@@ -1,0 +1,58 @@
+# Proposed Rust architecture
+
+The reference is Aeron 1.54.3. See [upstream analysis](upstream-analysis.md) for source paths and [compatibility](compatibility.md) for independently versioned interfaces. The M0 design is approved, with a replaceable transport required from M1.
+
+```mermaid
+flowchart LR
+  U[Existing Aeron clients] <-->|Archive SBE and Aeron streams| D[Upstream Media Driver]
+  D <-->|Mapped commands, counters and logs| T[Native Rust Aeron client]
+  T <--> C[Archive conductor]
+  T <--> W[Recorder]
+  T <--> R[Replayer]
+  C --> M[Catalog and mark file]
+  C <-->|Bounded commands and completions| W
+  C <-->|Bounded commands and completions| R
+  W --> F[Recording segments]
+  F --> R
+```
+
+## Ownership and scheduling
+
+| Owner | State and interface | Upstream model |
+| --- | --- | --- |
+| Runtime | Validated configuration, worker start/stop, directory lease, idle strategies and join results | `Archive.Context`, `Archive`, `ArchivingMediaDriver` |
+| Conductor | Control routing and sessions, authentication and authorization, recording and replay admission, catalog mutations, listing cursors, replication and segment-operation state | `ArchiveConductor`, `ControlSession`, `ReplicationSession`, list and delete sessions |
+| Recorder | Per-image sessions, segment writer and checksum scratch, written position and terminal result | `RecordingSession`, `RecordingWriter`, `DedicatedModeArchiveConductor` |
+| Replayer | Per-session file reader, position limit, exclusive publication and reusable scratch, retry state | `CreateReplayPublicationSession`, `ReplaySession`, `DedicatedModeArchiveConductor` |
+| Transport client | Driver lifecycle, command and response rings, image and publication access, counters, socket work delegated through driver | `ClientConductor`, `Image`, `ExclusivePublication` |
+
+Use a single duty-cycle model for caller-driven, shared-thread, and dedicated conductor/recorder/replayer modes. `Archive.Context` chooses these modes upstream. Execute each step with a configured work allowance, make idle strategy a runtime policy, and pass immutable session snapshots or ownership through bounded queues only in dedicated mode. The caller-driven mode must document that a poll can perform filesystem I/O. An ordinary async executor would still need bounded blocking-I/O ownership and control over scheduling. A thread per session increases scheduler and resource variance. Measure duty-cycle fairness and tail latency before adding specialized synchronization. See [ADR 002](adr/002-duty-cycles.md).
+
+In dedicated mode, avoid assuming client handles are transferable. Construct and use non-`Send` handles on their owner thread, subject to the transport gate. Reserve completion capacity at admission so a worker can always report its terminal result. Apply bounded work per cycle so an active recording or large listing cannot monopolize the conductor. Separate driver command progress from blocking file work when needed. Any extra driver client must justify its counter, subscription, and image ownership semantics. The transport acceptance test must prove this composition against upstream. An invoker can retain one owner for all handles as an initial integration slice.
+
+## Critical paths and failure ordering
+
+**Record.** A request establishes a subscription and subsequent image availability establishes a recording. Validate admission and reserve resources before acknowledging the relevant upstream transition. Borrow a contiguous image block for the duration of the write. Position advances after the complete block and configured sync. Expose the transport-facing recording counter in Aeron's counter system and retain its identity until a replay can observe the final catalog state. Keep the published written position distinct from persistence guarantees at sync level 0. A write or rollover failure must report a terminal outcome with the last supported position. Check how upstream treats errors after bytes were written.
+
+**Replay.** Validate descriptor, starting frame, channel parameters, and limits before publication setup. Replayer reads only through the applicable minimum of requested end, verified recorded extent and optional bounding counter. Recheck the final stop position on active-to-stopped handoff using recording identity and counter state. Accumulate contiguous aligned frames within reusable scratch, ending before padding and term/segment or configured I/O limits. Retain the cursor on transient publication failure, keep term padding in the position accounting, and release every publication and file on cancellation, timeout or disconnect. Require byte-level fixtures and a terminal-state assertion for each path.
+
+**Control and replication.** Decode within the received message, dispatch using template/session/correlation identifiers, and preserve per-session ordering for pending responses under Aeron backpressure. Bound response and listing state and verify the observable policy at capacity. Replication coordinates remote connect, descriptor lookup and replay with local recording and optional live destination. Carry a replication ID through local and remote handles, revalidate metadata before extension, and test cancellation/failure at each transition with the expected signals and cleanup. Treat replay merge and persistent subscription separately as client-side orchestration that also exercises server primitives.
+
+**Storage and shutdown.** One writable process owns the directory. Conductor serializes mutations and reserves recording/range use against worker starts. A destructive operation starts only when the relevant upstream state allows it and the affected readers/writers have reached the necessary handoff. Match stop-position persistence, signals and delete scheduling per operation. During shutdown, stop admission, request worker termination, collect terminal progress, release worker resources, persist catalog and close the mark file last. Validate fault outcomes around disk full, file creation/sync, rollover, catalog updates, deletion/rename, and process kill. The persistent format and sync policy follow [ADR 003](adr/003-storage.md).
+
+## Replaceable transport
+
+The Archive owns a small transport interface and accepts an adapter at construction. The library and CLI can select the default native adapter, and tests can construct the same Archive core with a deterministic one. A replacement implements the same interface and can be selected for a new Archive instance without modifying control, recording, replay, catalog, or storage code.
+
+Keep backend buffer types, publication and image handles, errors, and shared-memory details inside the adapter. The interface preserves transport semantics the Archive needs, including scoped access to frame blocks, positions and counters, raw frame and padding publication, and distinct backpressure and disconnect outcomes. Organize operations around owner-local handles. Prefer static dispatch on recording and replay paths, and confirm the cost at the transport gate. Grow the interface when a verified Archive behavior needs an operation.
+
+## Module and crate interfaces
+
+| Proposed boundary | Why it earns a boundary | Verification |
+| --- | --- | --- |
+| Internal workspace codec crate | Server, client, fixtures and inspection need the same versioned schema logic. Keep generated names private to the project and enforce a checked ingress. | Byte vectors from Java and C, deterministic regeneration, old acting-version cases and malformed-input tests |
+| Archive library with private storage, runtime, control, and session modules | A single public crate avoids prematurely committing to the catalog or worker internals. It exposes validated configuration, archive lifecycle, structured errors, and an explicitly polled client with an optional blocking convenience surface. | Public API examples, trait assertions for promised Send/Sync, end-to-end upstream client scenarios |
+| Archive-owned transport interface with interchangeable adapters | The native client and deterministic adapter serve the same Archive core. A separately maintained native client extension can live in its own crate. | Shared adapter contract tests and the native-client gate in [ADR 001](adr/001-transport.md) |
+| CLI binary target in the archive package initially | Shares configuration and disk verification without publishing those internals. Revisit a distinct crate for independently distributed tools. | Process startup/exit, archive inspection and offline mutation gates |
+
+A single crate with private codec modules is viable if code generation has no distinct build cost or consumers. Revisit before stabilization. Keep typed IDs and checked positions internally. Avoid locks across filesystem or transport calls. Document allocations, blocking, timeout, backpressure and Send/Sync per public entry point. Use safe positional I/O and bounded buffers first and profile mapping, cache layout, preallocation, copying and batching with the benchmark gates.
