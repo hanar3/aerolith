@@ -84,7 +84,16 @@ class ArchiveThroughput {
             elapsed = System.nanoTime() - start;
             archive.stopRecording(subscription);
         }
-        if (archive.getStopPosition(recording) != position) throw new IllegalStateException("recording stop");
+        // The stop command acknowledges the subscription before the recorder
+        // necessarily publishes its final catalog position.
+        await(() -> {
+            long stopped = archive.getStopPosition(recording);
+            if (stopped == AeronArchive.NULL_POSITION) return false;
+            if (stopped != position) {
+                throw new IllegalStateException("recording stop " + stopped + ", expected " + position);
+            }
+            return true;
+        });
         int[] seen = {0};
         long[] replayPosition = {0};
         long replayElapsed;
