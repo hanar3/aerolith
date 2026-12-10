@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use aerolith_archive::recording::{RecordingArchive, RecordingConfig};
-use aerolith_archive::storage::{ArchiveStorage, StorageConfig, SyncLevel};
+use aerolith_archive::storage::{ArchiveStorage, Checksum, StorageConfig, SyncLevel};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -29,6 +29,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "aeron:ipc?term-length=64k".into());
     let adapter = adapter::NativeTransport::connect(directory.clone())?;
     let archive_id = adapter.archive_id();
+    let checksum = match std::env::var("AEROLITH_CHECKSUM").as_deref() {
+        Ok("crc32") => Some(Checksum::Crc32),
+        Ok("crc32c") => Some(Checksum::Crc32c),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("AEROLITH_CHECKSUM must be crc32 or crc32c".into()),
+    };
     let storage = ArchiveStorage::open(
         archive,
         StorageConfig {
@@ -36,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             aeron_directory: directory,
             catalog_sync: SyncLevel::Data,
             segment_sync: SyncLevel::Data,
+            checksum,
             ..StorageConfig::default()
         },
     )?;

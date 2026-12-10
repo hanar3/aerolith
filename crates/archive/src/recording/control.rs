@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use aerolith_codec::{ARCHIVE_SCHEMA_ID, Message, encode, template};
 
-use crate::storage::RecordingId;
+use crate::storage::{RecordingId, StorageError};
 use crate::transport::OfferOutcome;
 
 use super::{
@@ -19,7 +19,7 @@ use super::listing::{
 
 use super::Authentication;
 use super::management::{
-    ATTACH, DELETE_DETACHED, DETACH, PURGE_RECORDING, PURGE_SEGMENTS, TRUNCATE,
+    ATTACH, DELETE_DETACHED, DETACH, MIGRATE, PURGE_RECORDING, PURGE_SEGMENTS, TRUNCATE,
 };
 use super::security::SessionAuth;
 
@@ -42,8 +42,11 @@ const CHALLENGE_RESPONSE: u16 = 60;
 const KEEP_ALIVE: u16 = 61;
 const REPLAY_TOKEN: u16 = 105;
 const PING: u16 = 106;
+const UPDATE_CHANNEL: u16 = 107;
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 const START_RECORDING_2: u16 = 63;
+const EXTEND_RECORDING: u16 = 11;
+const EXTEND_RECORDING_2: u16 = 64;
 const STOP_RECORDING_BY_ID: u16 = 65;
 const MAX_RECORDED_POSITION: u16 = 67;
 const ARCHIVE_ID: u16 = 68;
@@ -53,6 +56,16 @@ const UNKNOWN_RECORDING: i64 = 5;
 const ACTIVE_SUBSCRIPTION: i64 = 3;
 const UNKNOWN_SUBSCRIPTION: i64 = 4;
 const MAX_RECORDINGS: i64 = 8;
+
+struct SubscriptionRequest<'a> {
+    session: i64,
+    correlation: i64,
+    stream_id: i32,
+    source: i64,
+    auto_stop: bool,
+    channel: Option<&'a str>,
+    extension: Option<RecordingId>,
+}
 
 impl<T: RecordingTransport> RecordingArchive<T> {
     pub(super) fn poll_requests(&mut self) -> Result<usize, RecordingError> {
@@ -174,16 +187,19 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             | FIND_LAST_MATCHING => {
                 self.start_listing(session, correlation, message);
             }
-            START_RECORDING | START_RECORDING_2 => {
-                let auto_stop = template == START_RECORDING_2 && scalar(4) == 1;
-                self.start_subscription(
+            START_RECORDING | START_RECORDING_2 | EXTEND_RECORDING | EXTEND_RECORDING_2 => {
+                let extends = matches!(template, EXTEND_RECORDING | EXTEND_RECORDING_2);
+                let shift = usize::from(extends);
+                self.start_subscription(SubscriptionRequest {
                     session,
                     correlation,
-                    scalar(2) as i32,
-                    scalar(3),
-                    auto_stop,
-                    channel(message),
-                )?;
+                    stream_id: scalar(2 + shift) as i32,
+                    source: scalar(3 + shift),
+                    auto_stop: matches!(template, START_RECORDING_2 | EXTEND_RECORDING_2)
+                        && scalar(4 + shift) == 1,
+                    channel: channel(message),
+                    extension: extends.then(|| RecordingId(scalar(2))),
+                })?;
             }
             STOP_RECORDING => {
                 let id = channel(message)
@@ -223,7 +239,8 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 self.stop_all_replays(RecordingId(scalar(2)))?;
                 self.reply(session, correlation, NULL, 0, "");
             }
-            TRUNCATE | DETACH | DELETE_DETACHED | PURGE_SEGMENTS | ATTACH | PURGE_RECORDING => {
+            TRUNCATE | DETACH | DELETE_DETACHED | PURGE_SEGMENTS | ATTACH | MIGRATE
+            | PURGE_RECORDING => {
                 self.edit_history(
                     session,
                     correlation,
@@ -231,6 +248,35 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                     RecordingId(scalar(2)),
                     scalar(3),
                 )?;
+            }
+            UPDATE_CHANNEL => {
+                if self.sessions[&session].listing.is_some() {
+                    self.reply(
+                        session,
+                        correlation,
+                        1,
+                        1,
+                        "active listing already in progress",
+                    );
+                } else if let Some((original, stripped)) = channel(message).and_then(|channel| {
+                    channel_details(channel, 0)
+                        .ok()
+                        .map(|(stripped, _)| (channel, stripped))
+                }) {
+                    let id = RecordingId(scalar(2));
+                    match self
+                        .storage
+                        .update_recording_channel(id, &stripped, original)
+                    {
+                        Ok(()) => self.reply(session, correlation, NULL, 0, ""),
+                        Err(StorageError::UnknownRecording(_)) => {
+                            self.reply(session, correlation, id.0, 2, "")
+                        }
+                        Err(error) => self.reply(session, correlation, 0, 1, &error.to_string()),
+                    }
+                } else {
+                    self.reply(session, correlation, 0, 1, "invalid recording channel");
+                }
             }
             START_POSITION | RECORDING_POSITION | STOP_POSITION | MAX_RECORDED_POSITION => {
                 let id = RecordingId(scalar(2));
@@ -388,13 +434,48 @@ impl<T: RecordingTransport> RecordingArchive<T> {
 
     fn start_subscription(
         &mut self,
-        session: i64,
-        correlation: i64,
-        stream_id: i32,
-        source: i64,
-        auto_stop: bool,
-        channel: Option<&str>,
+        request: SubscriptionRequest<'_>,
     ) -> Result<(), RecordingError> {
+        let SubscriptionRequest {
+            session,
+            correlation,
+            stream_id,
+            source,
+            auto_stop,
+            channel,
+            extension,
+        } = request;
+        if let Some(id) = extension {
+            let record = self.storage.recording(id)?;
+            if record
+                .as_ref()
+                .is_none_or(|descriptor| descriptor.stream.stream_id != stream_id)
+            {
+                self.reply(
+                    session,
+                    correlation,
+                    UNKNOWN_RECORDING,
+                    1,
+                    "unknown recording or mismatched stream",
+                );
+                return Ok(());
+            }
+            if self.storage.recording_position(id).is_some()
+                || self
+                    .subscriptions
+                    .values()
+                    .any(|entry| entry.extension == Some(id) && !entry.retiring)
+            {
+                self.reply(
+                    session,
+                    correlation,
+                    2,
+                    1,
+                    "recording is active or has an extension subscription",
+                );
+                return Ok(());
+            }
+        }
         if self.subscriptions.len() >= self.config.max_recordings
             || self.recordings.len() >= self.config.max_recordings
         {
@@ -449,6 +530,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                         stripped,
                         key,
                         auto_stop,
+                        extension,
                         announced: false,
                         retiring: false,
                     },

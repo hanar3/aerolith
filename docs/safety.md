@@ -15,6 +15,13 @@ read-only and holds a shared Rust lock while checking the Java heartbeat.
 Coordinate Java startup externally during inspection and recovery. Filesystem
 power-loss behavior remains unqualified.
 
+Writable startup resolves staged links under exclusive ownership. A canonical
+path with a different inode fails recovery. Atomic catalog replacement keeps
+both migration range edits together and pairs changed descriptors with their
+CRC. Explicit repair of an unfinished checksummed recording removes a
+checksum-invalid final frame after validating the retained prefix and checking
+for a zero suffix. See the [M6 filesystem and handoff limits](compatibility.md#m6-storage-management-verification).
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |

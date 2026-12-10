@@ -164,6 +164,7 @@ struct Subscription {
     stripped: String,
     key: String,
     auto_stop: bool,
+    extension: Option<RecordingId>,
     announced: bool,
     retiring: bool,
 }
@@ -323,20 +324,42 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 self.reply(session, correlation, id, 0, "");
                 work += 1;
             }
+            let (extension, owner, correlation) = {
+                let spec = &self.subscriptions[&id];
+                (spec.extension, spec.session, spec.correlation)
+            };
             // Keep an ended image from being restarted while it remains visible to the driver.
             self.ignored_images
                 .retain(|&(sub, image)| sub != id || self.images.contains(&image));
             for index in 0..self.images.len() {
                 let image = self.images[index];
-                if self.recordings.len() >= self.config.max_recordings {
+                if self.recordings.len() >= self.config.max_recordings
+                    || extension.is_some_and(|id| self.storage.recording_position(id).is_some())
+                {
                     break;
                 }
                 if !self.recordings.contains_key(&(id, image))
                     && !self.ignored_images.contains(&(id, image))
                     && let Some(info) = self.transport.image_info(id, image)?
                 {
-                    self.start_image(id, image, info)?;
                     work += 1;
+                    match self.start_image(id, image, info) {
+                        Err(RecordingError::Storage(StorageError::InvalidExtension)) => {
+                            self.reply(
+                                owner,
+                                correlation,
+                                9,
+                                1,
+                                "image geometry or join position does not match recording",
+                            );
+                            self.transport.remove_subscription(id)?;
+                            self.subscriptions.remove(&id);
+                            self.ignored_images
+                                .retain(|&(subscription, _)| subscription != id);
+                            break;
+                        }
+                        result => result?,
+                    }
                 }
             }
         }
@@ -380,7 +403,12 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         }
         for index in 0..self.started.len() {
             let start = self.started[index];
-            self.signal(&start, 0);
+            let signal = if self.subscriptions[&start.subscription].extension.is_some() {
+                2
+            } else {
+                0
+            };
+            self.signal(&start, signal);
         }
         for index in 0..self.finished.len() {
             let key = self.finished[index];
@@ -411,7 +439,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         info: ImageInfo,
     ) -> Result<(), RecordingError> {
         let spec = &self.subscriptions[&subscription];
-        let id = self.storage.start_recording(RecordingSpec {
+        let stream = RecordingSpec {
             start_position: info.join_position,
             initial_term_id: info.initial_term_id,
             segment_length: self.config.segment_length.max(info.term_length),
@@ -422,7 +450,13 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             stripped_channel: spec.stripped.clone(),
             original_channel: spec.original.clone(),
             source_identity: info.source_identity.clone(),
-        })?;
+        };
+        let id = if let Some(id) = spec.extension {
+            self.storage.extend_recording(id, &stream)?;
+            id
+        } else {
+            self.storage.start_recording(stream)?
+        };
         let identity = info.source_identity.as_bytes();
         let identity = &identity[..identity.len().min(88)];
         let mut key = [0; 112];

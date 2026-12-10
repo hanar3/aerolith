@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use aerolith_codec::frame::{DATA_HEADER_LENGTH, FrameHeader, segment_base_position};
 
 use super::{
-    ArchiveStorage, FRAME_ALIGNMENT, RecordingDescriptor, RecordingId, RecordingSpec,
+    ArchiveStorage, Checksum, FRAME_ALIGNMENT, RecordingDescriptor, RecordingId, RecordingSpec,
     SegmentCursor, StorageError, SyncLevel, corrupt, segment,
 };
 
@@ -19,12 +19,96 @@ impl ArchiveStorage {
         verify_reader(self.reader(id)?)
     }
 
+    /// Continue a stopped recording at its exact stop with a new image.
+    /// Preserve its recording ID, original range start, channels, and geometry.
+    pub fn extend_recording(
+        &mut self,
+        id: RecordingId,
+        image: &RecordingSpec,
+    ) -> Result<(), StorageError> {
+        let descriptor = self.history_descriptor(id)?;
+        let stop = descriptor
+            .stop_position
+            .ok_or(StorageError::RecordingActive(id))?;
+        let mut stream = descriptor.stream;
+        if image.start_position != stop
+            || image.stream_id != stream.stream_id
+            || image.initial_term_id != stream.initial_term_id
+            || image.term_length != stream.term_length
+            || image.mtu_length != stream.mtu_length
+        {
+            return Err(StorageError::InvalidExtension);
+        }
+        let base = base_for(&stream, stop)?;
+        let files = files_for(&self.directory, id, |file_base| {
+            file_base > base || (file_base == base && stop == base)
+        })?;
+        let tail = (stop > base).then(|| segment::segment_path(&self.directory, id, base));
+        let outcome = (|| {
+            if let Some(path) = tail
+                && (open_segment(&path, false)?.is_some() || stop > stream.start_position)
+            {
+                erase_tail(
+                    &path,
+                    (stop - base) as u64,
+                    stream.segment_length,
+                    self.config.segment_sync,
+                )?;
+            }
+            delete_files(&self.directory, files, self.config.segment_sync)?;
+            stream.session_id = image.session_id;
+            let writer = segment::ActiveRecording::resume(
+                &self.directory,
+                id,
+                stream,
+                stop,
+                self.config.segment_sync,
+            )?;
+            self.catalog.extend(id, image.session_id)?;
+            self.active.insert(id, writer);
+            Ok(())
+        })();
+        outcome.or_else(|error| self.write_failure(error))
+    }
+
+    /// Replace the channel fields with an atomic catalog publication.
+    pub fn update_recording_channel(
+        &mut self,
+        id: RecordingId,
+        stripped: &str,
+        original: &str,
+    ) -> Result<(), StorageError> {
+        self.check_health()?;
+        self.catalog
+            .update_channels(id, stripped, original)
+            .or_else(|error| self.write_failure(error))
+    }
+
     /// Shorten a stopped recording. The new stop must be an existing frame boundary.
     /// Publish the shorter range before erasing bytes or removing segment files.
     pub fn truncate_recording(
         &mut self,
         id: RecordingId,
         position: i64,
+    ) -> Result<u64, StorageError> {
+        self.truncate(id, position, false)
+    }
+
+    /// Verify all retained frames and remove a damaged suffix at an operator-chosen position.
+    /// This requires a stopped descriptor and allows a corrupt frame at the cut itself.
+    pub fn repair_recording_tail(
+        &mut self,
+        id: RecordingId,
+        position: i64,
+    ) -> Result<u64, StorageError> {
+        self.truncate(id, position, true)
+    }
+
+    fn truncate(
+        &mut self,
+        id: RecordingId,
+        position: i64,
+        repair: bool,
     ) -> Result<u64, StorageError> {
         let descriptor = self.history_descriptor(id)?;
         let stop = descriptor
@@ -38,7 +122,15 @@ impl ArchiveStorage {
             ));
         }
         let base = base_for(stream, position)?;
-        if position != start && position != stop {
+        if repair {
+            let mut cursor = SegmentCursor::new(descriptor.clone());
+            let mut buffer = vec![0; stream.mtu_length as usize];
+            let mut current = start;
+            while current < position {
+                let frame = self.read_replay_frame(&mut cursor, current, position, &mut buffer)?;
+                current += frame.header.aligned_length()? as i64;
+            }
+        } else if position != start && position != stop {
             let mut cursor = SegmentCursor::new(descriptor.clone());
             let mut buffer = vec![0; stream.mtu_length as usize];
             self.read_replay_frame(&mut cursor, position, stop, &mut buffer)
@@ -125,7 +217,10 @@ impl ArchiveStorage {
         })?;
         let count = ((start - old_base) / segment_length) as u64;
         let outcome = (|| {
+            let sync = self.config.catalog_sync;
+            super::migration::stage_removals(&self.directory, &files, sync, false)?;
             self.catalog.set_start(id, start)?;
+            super::migration::finish(&self.directory, &self.catalog, sync)?;
             delete_files(&self.directory, files, self.config.segment_sync)?;
             Ok(count)
         })();
@@ -147,7 +242,7 @@ impl ArchiveStorage {
                 break;
             };
             let joined = attachment_start(&file, &path, base, stream)?;
-            verify_attachment(&file, &path, base, joined, stream)?;
+            verify_attachment(&file, &path, base, joined, stream, self.config.checksum)?;
             count += 1;
             start = joined;
             if start != base {
@@ -174,7 +269,10 @@ impl ArchiveStorage {
         let count = files.len() as u64;
         let outcome = (|| {
             if !deleted {
+                let sync = self.config.catalog_sync;
+                super::migration::stage_removals(&self.directory, &files, sync, true)?;
                 self.catalog.tombstone(id)?;
+                super::migration::finish(&self.directory, &self.catalog, sync)?;
             }
             delete_files(&self.directory, files, self.config.segment_sync)?;
             Ok(count)
@@ -355,16 +453,30 @@ fn verify_attachment(
     base: i64,
     start: i64,
     stream: &RecordingSpec,
+    checksum: Option<Checksum>,
 ) -> Result<(), StorageError> {
     let end = base + i64::from(stream.segment_length);
     let mut bytes = [0; DATA_HEADER_LENGTH];
     let mut position = start;
+    let mut payload = checksum.map(|_| vec![0; stream.mtu_length as usize]);
     while position < end {
         file.read_exact_at(&mut bytes, (position - base) as u64)?;
         let frame = FrameHeader::read(&bytes)
             .map_err(|_| corrupt(path, "invalid header in detached segment"))?;
         segment::validate_header(stream, frame, position, false)
             .map_err(|_| corrupt(path, "invalid frame geometry in detached segment"))?;
+        if let (Some(checksum), Some(payload)) = (checksum, &mut payload)
+            && frame.kind == aerolith_codec::frame::FrameKind::Data
+        {
+            segment::check_payload(
+                file,
+                path,
+                (position - base) as u64,
+                frame,
+                checksum,
+                payload,
+            )?;
+        }
         position += frame.aligned_length()? as i64;
     }
     if position != end {

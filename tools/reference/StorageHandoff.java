@@ -64,6 +64,13 @@ class StorageHandoff {
             switch (action) {
                 case "record" -> record(aeron, client, id);
                 case "replay" -> replay(client, id);
+                case "history-replay-original" -> historyReplay(client, id, 65472, 65664);
+                case "history-replay-extended" -> historyReplay(client, id, 65472, 65728);
+                case "history-replay-migrated" -> historyReplay(client, id, 65472, 65600);
+                case "history-java-extend-migrated" -> {
+                    historyExtend(aeron, client, id, 65600);
+                    historyReplay(client, id, 65472, 65664);
+                }
                 case "history-record" -> historyRecord(aeron, client);
                 case "history-detach" -> {
                     client.detachSegments(id, 65536);
@@ -154,6 +161,20 @@ class StorageHandoff {
             await("history recorded position", () -> archive.getRecordingPosition(recording) == 65664);
             archive.stopRecording(subscription);
             ensure(archive.getStopPosition(recording) == 65664, "history stop");
+        }
+    }
+
+    private static void historyExtend(Aeron aeron, AeronArchive archive, long id, long start) {
+        String channel = new ChannelUriStringBuilder().media("ipc").mtu(1024)
+            .initialPosition(start, 15, 65536).build();
+        long subscription = archive.extendRecording(id, channel, STREAM, SourceLocation.LOCAL, false);
+        try (var publication = aeron.addExclusivePublication(channel, STREAM)) {
+            await("Java extension counter", () -> archive.getRecordingPosition(id) == start);
+            var bytes = new UnsafeBuffer(JAVA);
+            await("Java extension offer", () -> publication.offer(bytes, 0, bytes.capacity(),
+                (buffer, offset, length) -> 777) == start + 64);
+            await("Java extension recorded", () -> archive.getRecordingPosition(id) == start + 64);
+            archive.stopRecording(subscription);
         }
     }
 

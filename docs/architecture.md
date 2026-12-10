@@ -44,8 +44,23 @@ that the reader cannot reach. The pinned Java conductor uses the same logical
 ordering for truncate and purge, then hands file deletion to a worker. The Rust
 slice completes the I/O on the owner and only then emits DELETE. The handoff
 fixtures check byte ranges and the storage tests simulate interruption immediately
-after the catalog update. A cross-recording migration needs separate recovery
-semantics because the same files affect two descriptors.
+after the catalog update. Cross-recording migration stages verified segment hard links before one atomic
+catalog replacement updates both ranges. Upstream renames each file and then
+updates the ranges separately. The staged links let Aerolith recover either
+side of publication without copying payloads. Restart resolves only staged
+files with matching inode identity against the committed range or the recording
+tombstone. Prefix purge and recording purge use the same link mechanism. A
+host interrupted during staging must recover in Rust before handing the
+directory to Java.
+
+**Catalog updates and checksums.** Fixed checksum-free position edits keep the
+upstream in-place layout. Variable-length channel rewrites and edits coupling a
+descriptor to its checksum use a validated replacement file. This costs a
+catalog scan and a new index while retaining the old snapshot until the
+replacement is published. Segment CRCs cover aligned payload bytes and occupy
+the upstream session-ID slot. The replay transport restores publication
+identity. Java directory handoffs verify these formats. Measure the copy and
+catalog rewrite costs before optimizing.
 
 **Control.** The Archive binds a session to its request image and retains one listing cursor and a bounded response queue per session. Authentication may accept, challenge, or reject. Policy callbacks run on the Archive owner with bounded credential and principal data. Authorize by schema and template before dispatch. The queue retains replies across backpressure and a timeout reclaims stalled sessions. Listings advance one entry per duty cycle and retain their slot until the final response is published. Compare this against the upstream conductor's larger scan batches when measuring listing throughput. The client is also caller-driven with one outstanding command. It exposes descriptors and asynchronous signals as events, scopes replies by session and correlation, and reports a timeout without automatically retrying a mutation.
 

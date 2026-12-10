@@ -9,6 +9,7 @@ pub(super) const DETACH: u16 = 53;
 pub(super) const DELETE_DETACHED: u16 = 54;
 pub(super) const PURGE_SEGMENTS: u16 = 55;
 pub(super) const ATTACH: u16 = 56;
+pub(super) const MIGRATE: u16 = 57;
 pub(super) const PURGE_RECORDING: u16 = 104;
 
 impl<T: RecordingTransport> RecordingArchive<T> {
@@ -20,7 +21,18 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         id: RecordingId,
         position: i64,
     ) -> Result<(), RecordingError> {
-        if (template == PURGE_RECORDING && self.replays.iter().any(|replay| replay.covers(id)))
+        let destination = RecordingId(position);
+        if (template == PURGE_RECORDING
+            && (self.replays.iter().any(|replay| replay.covers(id))
+                || self
+                    .subscriptions
+                    .values()
+                    .any(|sub| sub.extension == Some(id) && !sub.retiring)))
+            || (template == MIGRATE
+                && self
+                    .replays
+                    .iter()
+                    .any(|replay| replay.covers(id) || replay.covers(destination)))
             || (matches!(template, DETACH | PURGE_SEGMENTS)
                 && self
                     .replays
@@ -32,7 +44,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 correlation,
                 if template == PURGE_RECORDING { 2 } else { 0 },
                 1,
-                "recording range has an active replay",
+                "recording range is in use by replay or extension",
             );
             return Ok(());
         }
@@ -42,6 +54,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             DELETE_DETACHED => self.storage.delete_detached_segments(id),
             PURGE_SEGMENTS => self.storage.purge_segments(id, position),
             ATTACH => self.storage.attach_segments(id),
+            MIGRATE => self.storage.migrate_segments(id, destination),
             PURGE_RECORDING => self.storage.purge_recording(id),
             _ => unreachable!("history dispatch"),
         };
@@ -61,7 +74,8 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 if matches!(
                     template,
                     TRUNCATE | DELETE_DETACHED | PURGE_SEGMENTS | PURGE_RECORDING
-                ) {
+                ) || (template == MIGRATE && count != 0)
+                {
                     self.delete_signal(session, correlation, id);
                 }
             }

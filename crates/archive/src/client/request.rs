@@ -21,6 +21,13 @@ pub enum Request<'a> {
         source: SourceLocation,
         auto_stop: bool,
     },
+    ExtendRecording {
+        id: RecordingId,
+        channel: &'a str,
+        stream: i32,
+        source: SourceLocation,
+        auto_stop: bool,
+    },
     StopRecording {
         subscription: i64,
     },
@@ -63,6 +70,10 @@ pub enum Request<'a> {
         stream: i32,
         counter: Option<i32>,
     },
+    UpdateChannel {
+        id: RecordingId,
+        channel: &'a str,
+    },
     Truncate {
         id: RecordingId,
         position: i64,
@@ -80,6 +91,10 @@ pub enum Request<'a> {
     },
     AttachSegments {
         id: RecordingId,
+    },
+    MigrateSegments {
+        source: RecordingId,
+        destination: RecordingId,
     },
     PurgeRecording {
         id: RecordingId,
@@ -117,6 +132,24 @@ impl Request<'_> {
                 &[
                     session,
                     correlation,
+                    i64::from(stream),
+                    i64::from(matches!(source, SourceLocation::Remote)),
+                    i64::from(auto_stop),
+                ],
+                &[channel.as_bytes()],
+            ),
+            Self::ExtendRecording {
+                id,
+                channel,
+                stream,
+                source,
+                auto_stop,
+            } => command(
+                64,
+                &[
+                    session,
+                    correlation,
+                    id.0,
                     i64::from(stream),
                     i64::from(matches!(source, SourceLocation::Remote)),
                     i64::from(auto_stop),
@@ -245,6 +278,9 @@ impl Request<'_> {
                     )
                 }
             }
+            Self::UpdateChannel { id, channel } => {
+                command(107, &[session, correlation, id.0], &[channel.as_bytes()])
+            }
             Self::Truncate { id, position } => {
                 command(13, &[session, correlation, id.0, position], &[])
             }
@@ -256,6 +292,10 @@ impl Request<'_> {
                 command(55, &[session, correlation, id.0, position], &[])
             }
             Self::AttachSegments { id } => command(56, &[session, correlation, id.0], &[]),
+            Self::MigrateSegments {
+                source,
+                destination,
+            } => command(57, &[session, correlation, source.0, destination.0], &[]),
             Self::PurgeRecording { id } => command(104, &[session, correlation, id.0], &[]),
             Self::StopReplay { replay } => command(7, &[session, correlation, replay], &[]),
             Self::StopAllReplays { recording } => command(

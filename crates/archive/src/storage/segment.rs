@@ -11,7 +11,10 @@ use aerolith_codec::frame::{
     split_frame,
 };
 
-use super::{RecordingDescriptor, RecordingId, RecordingSpec, StorageError, SyncLevel, corrupt};
+use super::{
+    Checksum, RecordingDescriptor, RecordingId, RecordingSpec, StorageConfig, StorageError,
+    SyncLevel, corrupt,
+};
 
 const RECOVERY_PAGE: u64 = 4096;
 
@@ -30,12 +33,14 @@ pub struct RecordingReader<'a> {
     cursor: SegmentCursor,
     position: i64,
     stop: i64,
+    checksum: Option<Checksum>,
 }
 
 impl<'a> RecordingReader<'a> {
     pub(super) fn new(
         directory: &'a Path,
         recording: RecordingDescriptor,
+        checksum: Option<Checksum>,
     ) -> Result<Self, StorageError> {
         let stop = recording
             .stop_position
@@ -44,6 +49,7 @@ impl<'a> RecordingReader<'a> {
             directory,
             position: recording.stream.start_position,
             stop,
+            checksum,
             cursor: SegmentCursor::new(recording),
         })
     }
@@ -60,9 +66,13 @@ impl<'a> RecordingReader<'a> {
         if self.position == self.stop {
             return Ok(None);
         }
-        let frame = self
-            .cursor
-            .read_at(self.directory, self.position, self.stop, output)?;
+        let frame = self.cursor.read_at(
+            self.directory,
+            self.position,
+            self.stop,
+            output,
+            self.checksum,
+        )?;
         self.position = advance(self.position, frame.header.aligned_length()?)?;
         Ok(Some(frame))
     }
@@ -87,6 +97,7 @@ impl SegmentCursor {
         position: i64,
         recorded_position: i64,
         output: &'a mut [u8],
+        checksum: Option<Checksum>,
     ) -> Result<StoredFrame<'a>, StorageError> {
         let stream = &self.recording.stream;
         if position >= recorded_position {
@@ -132,6 +143,15 @@ impl SegmentCursor {
                 offset + DATA_HEADER_LENGTH as u64,
             )?;
         }
+        if let Some(checksum) = checksum
+            && header.kind == FrameKind::Data
+            && checksum.digest(&bytes[DATA_HEADER_LENGTH..]) != header.session_id as u32
+        {
+            return Err(corrupt(
+                &segment_path(directory, self.recording.id, base),
+                "recording frame checksum mismatch",
+            ));
+        }
         Ok(StoredFrame {
             position,
             header,
@@ -170,6 +190,37 @@ impl ActiveRecording {
         })
     }
 
+    pub(super) fn resume(
+        directory: &Path,
+        id: RecordingId,
+        stream: RecordingSpec,
+        position: i64,
+        sync: SyncLevel,
+    ) -> Result<Self, StorageError> {
+        let base = segment_base_position(
+            stream.start_position,
+            position,
+            stream.term_length,
+            stream.segment_length,
+        )?;
+        let file = if position == base {
+            open_new(directory, id, base, stream.segment_length, sync)?
+        } else {
+            let path = segment_path(directory, id, base);
+            if position == stream.start_position && !path.try_exists()? {
+                open_new(directory, id, base, stream.segment_length, sync)?
+            } else {
+                OpenOptions::new().read(true).write(true).open(path)?
+            }
+        };
+        Ok(Self {
+            stream,
+            position,
+            base,
+            file,
+        })
+    }
+
     pub(super) fn position(&self) -> i64 {
         self.position
     }
@@ -180,6 +231,7 @@ impl ActiveRecording {
         id: RecordingId,
         bytes: &[u8],
         sync: SyncLevel,
+        checksum: Option<Checksum>,
     ) -> Result<i64, StorageError> {
         let first = FrameHeader::read(bytes)?;
         let length = if first.kind == FrameKind::Padding {
@@ -222,7 +274,19 @@ impl ActiveRecording {
         } else {
             bytes
         };
-        self.file.write_all_at(physical, offset)?;
+        if let Some(checksum) = checksum.filter(|_| first.kind == FrameKind::Data) {
+            let mut checked = physical.to_vec();
+            let mut start = 0;
+            while start < checked.len() {
+                let length = FrameHeader::read(&checked[start..])?.aligned_length()?;
+                let crc = checksum.digest(&checked[start + DATA_HEADER_LENGTH..start + length]);
+                checked[start + 12..start + 16].copy_from_slice(&crc.to_le_bytes());
+                start += length;
+            }
+            self.file.write_all_at(&checked, offset)?;
+        } else {
+            self.file.write_all_at(physical, offset)?;
+        }
         sync.sync(&self.file)?;
 
         if next == segment_end {
@@ -336,7 +400,9 @@ pub(super) fn index_segments(
 pub(super) fn recover(
     recording: &RecordingDescriptor,
     segments: Option<&BTreeMap<i64, PathBuf>>,
+    config: &StorageConfig,
 ) -> Result<i64, StorageError> {
+    let checksum = config.checksum;
     let stream = &recording.stream;
     let first = segment_base_position(
         stream.start_position,
@@ -369,6 +435,16 @@ pub(super) fn recover(
         return Ok(stream.start_position);
     };
 
+    if config.repair_incomplete_checksum_tail && stream.start_position < base {
+        let directory = path.parent().expect("recording directory");
+        let mut cursor = SegmentCursor::new(recording.clone());
+        let mut payload = vec![0; stream.mtu_length as usize];
+        let mut position = stream.start_position;
+        while position < base {
+            let frame = cursor.read_at(directory, position, base, &mut payload, checksum)?;
+            position = advance(position, frame.header.aligned_length()?)?;
+        }
+    }
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     if size > u64::from(stream.segment_length) {
@@ -377,6 +453,7 @@ pub(super) fn recover(
     let mut offset = (stream.start_position - base).max(0) as u64;
     let mut last = None;
     let mut bytes = [0; DATA_HEADER_LENGTH];
+    let mut payload = checksum.map(|_| vec![0; stream.mtu_length as usize]);
     while offset < size {
         let remaining = size - offset;
         if remaining < 4 {
@@ -401,10 +478,27 @@ pub(super) fn recover(
             // A physical EOF makes the incomplete tail unambiguous.
             break;
         }
+        if let (Some(checksum), Some(payload)) = (checksum, &mut payload)
+            && header.kind == FrameKind::Data
+            && let Err(error) = check_payload(&file, path, offset, header, checksum, payload)
+        {
+            if config.repair_incomplete_checksum_tail
+                && matches!(error, StorageError::Corrupt { .. })
+                && zero_suffix(&file, offset + aligned, size)?
+            {
+                let repair = OpenOptions::new().write(true).open(path)?;
+                repair.set_len(offset)?;
+                repair.set_len(u64::from(stream.segment_length))?;
+                config.segment_sync.sync(&repair)?;
+                break;
+            }
+            return Err(error);
+        }
         last = Some((header.kind, offset, aligned));
         offset += aligned;
     }
-    if let Some((FrameKind::Data, start, length)) = last
+    if checksum.is_none()
+        && let Some((FrameKind::Data, start, length)) = last
         && start / RECOVERY_PAGE != (start + length - 1) / RECOVERY_PAGE
         && !last_frame_has_data_after_page_boundary(&file, start, length)?
     {
@@ -418,6 +512,35 @@ pub(super) fn recover(
         return Err(corrupt(path, "recovered position exceeds the stream limit"));
     }
     Ok(position)
+}
+
+pub(super) fn check_payload(
+    file: &File,
+    path: &Path,
+    offset: u64,
+    header: FrameHeader,
+    checksum: Checksum,
+    buffer: &mut [u8],
+) -> Result<(), StorageError> {
+    let size = header.aligned_length()? - DATA_HEADER_LENGTH;
+    file.read_exact_at(&mut buffer[..size], offset + DATA_HEADER_LENGTH as u64)?;
+    if checksum.digest(&buffer[..size]) != header.session_id as u32 {
+        return Err(corrupt(path, "recording frame checksum mismatch"));
+    }
+    Ok(())
+}
+
+fn zero_suffix(file: &File, mut offset: u64, size: u64) -> io::Result<bool> {
+    let mut buffer = [0; 4096];
+    while offset < size {
+        let length = (size - offset).min(buffer.len() as u64) as usize;
+        file.read_exact_at(&mut buffer[..length], offset)?;
+        if buffer[..length].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        offset += length as u64;
+    }
+    Ok(true)
 }
 
 fn last_frame_has_data_after_page_boundary(

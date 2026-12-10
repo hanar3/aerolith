@@ -1,15 +1,15 @@
 //! Aeron major-3 catalog framing. The index retains offsets, not descriptor strings.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use aerolith_codec::{ARCHIVE_SCHEMA_ID, HEADER_LENGTH, Header, Message, encode, template};
 
 use super::{
-    FRAME_ALIGNMENT, INITIAL_CATALOG_BYTES, NULL, RecordingDescriptor, RecordingId, RecordingSpec,
-    StorageConfig, StorageError, SyncLevel, VERSION, corrupt,
+    Checksum, FRAME_ALIGNMENT, INITIAL_CATALOG_BYTES, NULL, RecordingDescriptor, RecordingId,
+    RecordingSpec, StorageConfig, StorageError, SyncLevel, VERSION, corrupt,
 };
 
 const HEADER_BYTES: u64 = 32;
@@ -37,6 +37,7 @@ pub(super) struct Catalog {
     max_bytes: u64,
     alignment: u64,
     sync: SyncLevel,
+    checksum: Option<Checksum>,
 }
 
 impl Catalog {
@@ -67,13 +68,28 @@ impl Catalog {
             config.catalog_sync.sync_directory(directory)?;
         }
 
-        Self::read_catalog(path, file, config.max_catalog_bytes, config.catalog_sync)
+        Self::read_catalog(
+            path,
+            file,
+            config.max_catalog_bytes,
+            config.catalog_sync,
+            config.checksum,
+        )
     }
 
-    pub(super) fn inspect(directory: &Path) -> Result<Self, StorageError> {
+    pub(super) fn inspect(
+        directory: &Path,
+        checksum: Option<Checksum>,
+    ) -> Result<Self, StorageError> {
         let path = directory.join("archive.catalog");
         let file = File::open(&path)?;
-        Self::read_catalog(path, file, super::UPSTREAM_CATALOG_LIMIT, SyncLevel::None)
+        Self::read_catalog(
+            path,
+            file,
+            super::UPSTREAM_CATALOG_LIMIT,
+            SyncLevel::None,
+            checksum,
+        )
     }
 
     fn read_catalog(
@@ -81,6 +97,7 @@ impl Catalog {
         file: File,
         max_bytes: u64,
         sync: SyncLevel,
+        checksum: Option<Checksum>,
     ) -> Result<Self, StorageError> {
         let capacity = file.metadata()?.len();
         if capacity < HEADER_BYTES {
@@ -121,6 +138,7 @@ impl Catalog {
             max_bytes,
             alignment,
             sync,
+            checksum,
         };
         catalog.scan()?;
         Ok(catalog)
@@ -162,8 +180,10 @@ impl Catalog {
             }
             match state {
                 VALID => {
-                    if checksum != 0 {
-                        return Err(StorageError::Unsupported("checksummed catalog"));
+                    if self.checksum.is_none() && checksum != 0 {
+                        return Err(StorageError::Unsupported(
+                            "checksum configuration required for catalog",
+                        ));
                     }
                     self.read(entry)?;
                     self.index.insert(RecordingId(id), entry);
@@ -249,6 +269,10 @@ impl Catalog {
         .map_err(|_| StorageError::InvalidRecording("descriptor encoding"))?;
         bytes[body_offset - HEADER_LENGTH..body_offset].fill(0);
         bytes[4..8].copy_from_slice(&VALID.to_le_bytes());
+        if let Some(checksum) = self.checksum {
+            let crc = checksum.digest(&bytes[body_offset..]);
+            bytes[8..12].copy_from_slice(&crc.to_le_bytes());
+        }
 
         if new_end > self.capacity {
             let new_capacity = self
@@ -289,6 +313,12 @@ impl Catalog {
         position: i64,
         timestamp: i64,
     ) -> Result<(), StorageError> {
+        if self.checksum.is_some() {
+            return self.set_fields(
+                id,
+                &[(4, &timestamp.to_le_bytes()), (6, &position.to_le_bytes())],
+            );
+        }
         let entry = self
             .index
             .get(&id)
@@ -308,20 +338,47 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn set_start(&self, id: RecordingId, position: i64) -> Result<(), StorageError> {
+    pub(super) fn extend(&mut self, id: RecordingId, session: i32) -> Result<(), StorageError> {
+        if self.checksum.is_some() {
+            return self.set_fields(
+                id,
+                &[
+                    (11, &session.to_le_bytes()),
+                    (4, &NULL.to_le_bytes()),
+                    (6, &NULL.to_le_bytes()),
+                ],
+            );
+        }
+        let entry = self
+            .index
+            .get(&id)
+            .ok_or(StorageError::UnknownRecording(id))?;
+        let body = entry.offset + ENTRY_HEADER_BYTES;
+        let fields = descriptor_layout().fixed;
+        self.file
+            .write_all_at(&session.to_le_bytes(), body + fields[11].offset as u64)?;
+        self.file
+            .write_all_at(&NULL.to_le_bytes(), body + fields[4].offset as u64)?;
+        self.set_stop(id, NULL)
+    }
+
+    pub(super) fn set_start(&mut self, id: RecordingId, position: i64) -> Result<(), StorageError> {
         self.set_position(id, 5, position)
     }
 
-    pub(super) fn set_stop(&self, id: RecordingId, position: i64) -> Result<(), StorageError> {
+    pub(super) fn set_stop(&mut self, id: RecordingId, position: i64) -> Result<(), StorageError> {
         self.set_position(id, 6, position)
     }
 
     fn set_position(
-        &self,
+        &mut self,
         id: RecordingId,
         index: usize,
         position: i64,
     ) -> Result<(), StorageError> {
+        if self.checksum.is_some() {
+            return self.set_fields(id, &[(index, &position.to_le_bytes())]);
+        }
         let entry = self
             .index
             .get(&id)
@@ -333,6 +390,26 @@ impl Catalog {
         )?;
         self.sync.sync(&self.file)?;
         Ok(())
+    }
+
+    fn set_fields(
+        &mut self,
+        id: RecordingId,
+        fields: &[(usize, &[u8])],
+    ) -> Result<(), StorageError> {
+        if !self.index.contains_key(&id) {
+            return Err(StorageError::UnknownRecording(id));
+        }
+        self.rewrite(|entry, frame| {
+            if entry == id {
+                for &(index, bytes) in fields {
+                    let offset =
+                        ENTRY_HEADER_BYTES as usize + descriptor_layout().fixed[index].offset;
+                    frame[offset..offset + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn tombstone(&mut self, id: RecordingId) -> Result<(), StorageError> {
@@ -410,6 +487,16 @@ impl Catalog {
         let mut body = vec![0; entry.body_len as usize];
         self.file
             .read_exact_at(&mut body, entry.offset + ENTRY_HEADER_BYTES)?;
+        if let Some(checksum) = self.checksum {
+            let mut bytes = [0; 4];
+            self.file.read_exact_at(&mut bytes, entry.offset + 8)?;
+            if checksum.digest(&body) != u32::from_le_bytes(bytes) {
+                return Err(corrupt(
+                    &self.path,
+                    "recording descriptor checksum mismatch",
+                ));
+            }
+        }
         let layout = descriptor_layout();
         let header = Header {
             block_length: layout.block_length,
@@ -459,6 +546,157 @@ impl Catalog {
             stop_position: (position != NULL).then_some(position),
             stream,
         })
+    }
+
+    pub(super) fn migrate_ranges(
+        &mut self,
+        source: RecordingId,
+        source_stop: i64,
+        destination: RecordingId,
+        destination_field: usize,
+        destination_position: i64,
+    ) -> Result<(), StorageError> {
+        self.rewrite(|entry, frame| {
+            let edit = if entry == source {
+                Some((6, source_stop))
+            } else if entry == destination {
+                Some((destination_field, destination_position))
+            } else {
+                None
+            };
+            if let Some((field, value)) = edit {
+                let offset = ENTRY_HEADER_BYTES as usize + descriptor_layout().fixed[field].offset;
+                frame[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn update_channels(
+        &mut self,
+        id: RecordingId,
+        stripped: &str,
+        original: &str,
+    ) -> Result<(), StorageError> {
+        let descriptor = self
+            .recording(id)?
+            .ok_or(StorageError::UnknownRecording(id))?;
+        if !stripped.is_ascii() || !original.is_ascii() {
+            return Err(StorageError::InvalidRecording("channels must be ASCII"));
+        }
+        let identity = descriptor.stream.source_identity.as_bytes();
+        let fields = [stripped.as_bytes(), original.as_bytes(), identity];
+        let alignment = self.alignment;
+        self.rewrite(|entry_id, frame| {
+            if entry_id != id {
+                return Ok(());
+            }
+            let fixed_end =
+                ENTRY_HEADER_BYTES as usize + usize::from(descriptor_layout().block_length);
+            let len = fields
+                .iter()
+                .try_fold(fixed_end as u64, |size, item| {
+                    size.checked_add(4)?.checked_add(item.len() as u64)
+                })
+                .ok_or(StorageError::CatalogFull)?;
+            let frame_len = align(len, alignment);
+            if frame_len > MAX_ENTRY_BYTES {
+                return Err(StorageError::InvalidRecording("descriptor exceeds 1 MiB"));
+            }
+            frame.truncate(fixed_end);
+            for field in fields {
+                frame.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                frame.extend_from_slice(field);
+            }
+            frame.resize(frame_len as usize, 0);
+            frame[..4].copy_from_slice(&((frame_len - ENTRY_HEADER_BYTES) as i32).to_le_bytes());
+            Ok(())
+        })
+    }
+
+    fn rewrite(
+        &mut self,
+        mut change: impl FnMut(RecordingId, &mut Vec<u8>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let directory = self.path.parent().expect("catalog directory");
+        let stage_path = directory.join(super::catalog_rewrite::STAGED_CATALOG);
+        let staged = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)?;
+        let stage = super::catalog_rewrite::StagedCatalog(stage_path);
+        staged.set_permissions(self.file.metadata()?.permissions())?;
+
+        let mut header = [0; HEADER_BYTES as usize];
+        self.file.read_exact_at(&mut header, 0)?;
+        // Preserve IDs reserved by earlier interrupted adds.
+        header[8..16].copy_from_slice(&self.next_id.to_le_bytes());
+        staged.write_all_at(&header, 0)?;
+        let mut source = HEADER_BYTES;
+        let mut target = HEADER_BYTES;
+        let mut frame = Vec::new();
+        while source < self.end {
+            let mut length = [0; 4];
+            self.file.read_exact_at(&mut length, source)?;
+            let body_len = u64::try_from(i32::from_le_bytes(length))
+                .map_err(|_| corrupt(&self.path, "invalid descriptor length during rewrite"))?;
+            let frame_len = align(ENTRY_HEADER_BYTES + body_len, self.alignment);
+            if body_len < 80 || frame_len > MAX_ENTRY_BYTES || frame_len > self.end - source {
+                return Err(corrupt(&self.path, "invalid descriptor during rewrite"));
+            }
+            frame.resize(frame_len as usize, 0);
+            self.file.read_exact_at(&mut frame, source)?;
+            let id = RecordingId(i64::from_le_bytes(
+                frame[48..56].try_into().expect("recording ID field"),
+            ));
+            if let Some(checksum) = self.checksum
+                && i32::from_le_bytes(frame[4..8].try_into().expect("recording state field"))
+                    == VALID
+            {
+                let offset = ENTRY_HEADER_BYTES as usize;
+                let crc =
+                    u32::from_le_bytes(frame[8..12].try_into().expect("descriptor checksum field"));
+                if checksum.digest(&frame[offset..offset + body_len as usize]) != crc {
+                    return Err(corrupt(
+                        &self.path,
+                        "recording descriptor checksum mismatch during rewrite",
+                    ));
+                }
+            }
+            change(id, &mut frame)?;
+            if let Some(checksum) = self.checksum
+                && i32::from_le_bytes(frame[4..8].try_into().expect("recording state field"))
+                    == VALID
+            {
+                let body_len =
+                    i32::from_le_bytes(frame[..4].try_into().expect("recording length field"))
+                        as usize;
+                let offset = ENTRY_HEADER_BYTES as usize;
+                let crc = checksum.digest(&frame[offset..offset + body_len]);
+                frame[8..12].copy_from_slice(&crc.to_le_bytes());
+            }
+            let end = target + frame.len() as u64;
+            if end > self.max_bytes {
+                return Err(StorageError::CatalogFull);
+            }
+            staged.write_all_at(&frame, target)?;
+            source += frame_len;
+            target = end;
+        }
+        staged.set_len(target.max(self.capacity))?;
+        self.sync.sync(&staged)?;
+        let replacement = Self::read_catalog(
+            self.path.clone(),
+            staged,
+            self.max_bytes,
+            self.sync,
+            self.checksum,
+        )?;
+        fs::rename(&stage.0, &self.path)?;
+        self.sync.sync_directory(directory)?;
+        *self = replacement;
+        Ok(())
     }
 
     pub(super) fn close(&self) -> Result<(), StorageError> {

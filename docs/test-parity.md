@@ -65,6 +65,10 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ManageRecordingHistoryTest.shouldDetachThenAttachWhenStartNotSegmentAligned` | `history_interop.py` and `a_bad_detached_file_does_not_publish_a_new_start` | Java and Rust mutually attach a sparse detached prefix. A corrupt prefix leaves the visible start unchanged. Gap and active-replay cases are covered in Rust and Java fixtures. |
 | `DeleteSegmentsSessionTest` physical removal and catalog state | `history_interop.py`, `retry_finishes_tail_cleanup_after_the_smaller_stop_was_committed`, and `purge_retries_unlinked_files_after_the_tombstone_was_committed` | Partial. Cleanup is synchronous and emits DELETE after I/O. Direct Rust retries at the persisted stop and deleted state pass after simulated interruptions. |
 | `CatalogTest` restart and `ArchiveToolTests` inspection | `recovery_refuses_to_publish_a_stop_across_a_missing_segment`, `read_only_inspection_holds_a_shared_mark_and_detects_corruption` | Structural frame and geometry checks pass. Checksum and repair coverage remains open. |
+| `ExtendRecordingTest`, `UpdateChannelSession` | `M6CompletionInterop`, `a_growing_channel_rewrite_preserves_neighboring_descriptors_and_reserved_ids` | Rust extends and updates a Java recording. Java replays the result and extends a Rust-migrated recording in the reverse direction. |
+| `MigrateSegmentsTest` | `M6CompletionInterop`, `migration_appends_at_a_segment_boundary_and_refuses_a_conflicting_path`, `restart_resolves_migration_links_on_either_side_of_publication` | Java IPC migration passes against Rust. Injected on-disk states cover both sides of catalog publication. |
+| `ChecksumsTest`, `ReplaySessionTest.shouldDoCrcForEachDataFrame`, `ArchiveToolTests` | `storage_completion.py`, Rust checksum and repair tests | CRC-32 and CRC-32C directory handoffs pass. Offline verification detects injected payload damage and explicit repair removes the suffix. |
+| `ArchiveMigration_2_3Test` | `storage_completion.py` | Reframes a Java recording as a 2.1 fixed-slot fixture. Rust converts to a new directory and Java replays. |
 
 ## Verification approach
 

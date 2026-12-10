@@ -259,8 +259,7 @@ control message limit and a 480-byte native adapter URI limit. It qualifies IPC
 response-mode replay with the Java client and fixed replay channels with the Rust
 client. Dynamic UDP response endpoints, simultaneous local and remote request
 subscriptions, control-session counters, longer and older-peer qualification,
-and Rust-client response-mode replay remain open. Channel updates require a catalog
-rewrite and are tracked with M6. See the [feature matrix](feature-parity.md) and
+and Rust-client response-mode replay remain open. M6 adds catalog channel updates. See the [feature matrix](feature-parity.md) and
 [test mappings](test-parity.md).
 
 ## M6 storage management verification
@@ -281,10 +280,8 @@ Storage operations are synchronous and can block the service duty cycle.
 Truncate leaves the stop timestamp intact. Detach retains the ordinary
 `<recordingId>-<segmentBasePosition>.rec` names. The catalog publishes the
 new visible range before bytes are discarded. Retrying truncate at its new stop
-or whole-recording purge can complete interrupted physical cleanup. An
-interrupted prefix purge can leave older files detached. Review those files
-before explicitly deleting detached history, since it may include earlier
-detaches.
+or whole-recording purge can complete interrupted physical cleanup. Startup resolves staged prefix and recording purges against the committed catalog.
+Earlier detached history stays outside the staged set for prefix purge.
 
 The offline tool provides read-only `list` and `verify` for a quiescent
 directory. `verify` checks each frame in the committed visible range of a
@@ -306,7 +303,36 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/history_interop.py \
 PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/storage_handoff.py   --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar   --rust target/debug/examples/storage_handoff --archive-tool target/debug/aerolith-archive-tool
 ```
 
-Cross-recording migration requires recoverable ordering across two catalog
-ranges and the physical file moves. Legacy format upgrades, checksum-aware
-repair, channel changes and recording extension also remain open. No
-custom persistent format was introduced. [Pinned ArchiveConductor](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveConductor.java) · [Pinned Catalog](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/Catalog.java)
+The completion harness adds these handoffs with Aeron 1.54.3 and JDK 25 on
+ARM64 macOS.
+
+| Scenario | Verified outcome |
+| --- | --- |
+| CRC-32 and CRC-32C | Rust reads Java catalog and segment CRCs, extends at the exact stop, updates the channel and replays. Java opens and replays the result. |
+| Checksummed repair | The tool reports a corrupted data frame, verifies the retained prefix and clears the suffix at an explicit cut. Java replays the retained data. |
+| Cross-recording migration | Java control invokes migration in Rust. The source range becomes empty. Java replays and extends the destination, and Rust verifies the Java extension. |
+| Major-2 conversion | Rust converts a fixed-entry 2.1 fixture to a new directory. Java replays the result. The source archive stays available. |
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/storage_completion.py   --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar   --native tools/native-recording/target/debug/aerolith-native-recording   --tool target/debug/aerolith-archive-tool
+
+target/debug/aerolith-archive-tool --checksum crc32c verify /path/to/archive 0
+target/debug/aerolith-archive-tool --checksum crc32c repair-tail /path/to/archive 0 65536
+target/debug/aerolith-archive-tool --checksum crc32c repair-unfinished /path/to/archive
+target/debug/aerolith-archive-tool upgrade-v2 /path/to/legacy /path/to/new-archive
+```
+
+Select the matching checksum explicitly. The Rust config uses one algorithm
+for catalog records and segments. The native adapter accepts
+`AEROLITH_CHECKSUM=crc32` or `crc32c`. Checksum-free archives support structural
+verification. Stopped-recording repair requires an operator-selected cut.
+Unfinished checksummed repair can discard a checksum-invalid final frame
+after validating the retained data and confirming a zero suffix. Ambiguous
+checksum-free tails remain subject to conservative recovery.
+
+Migration and staged purge require same-filesystem hard links. Catalog
+replacements and segment staging use temporary files and links with ordinary
+Aeron bytes. If Rust is interrupted during staging, run Rust recovery before
+handing the directory to Java. Major-0 and major-1 upgrades, custom checksum
+algorithms, asymmetric checksum configuration and power-loss qualification
+remain outside the verified scope. [Pinned ArchiveConductor](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveConductor.java) · [Pinned Catalog](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/Catalog.java) · [Pinned ArchiveMigration_2_3](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveMigration_2_3.java)

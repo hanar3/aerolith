@@ -4,10 +4,14 @@
 //! changes and can interleave writes to several recordings.
 
 mod catalog;
+mod catalog_rewrite;
+mod checksum;
 mod history;
 mod inspection;
 mod mark;
+mod migration;
 mod segment;
+mod upgrade;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -20,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aerolith_codec::frame::{FrameError, segment_base_position};
 
 use catalog::Catalog;
+pub use checksum::Checksum;
 pub use history::Verification;
 pub use inspection::ArchiveInspection;
 use mark::Mark;
@@ -69,11 +74,14 @@ impl SyncLevel {
     }
 }
 
-/// Format and durability configuration for a checksum-free archive directory.
+/// Format and durability configuration for an archive directory.
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub catalog_sync: SyncLevel,
     pub segment_sync: SyncLevel,
+    pub checksum: Option<Checksum>,
+    /// Permit removal of a checksum-invalid final frame followed only by zeros during explicit recovery.
+    pub repair_incomplete_checksum_tail: bool,
     /// Upper bound on catalog file length, including its preallocated tail.
     pub max_catalog_bytes: u64,
     /// Page size from the Media Driver configuration, or 4096 for standalone storage.
@@ -87,6 +95,8 @@ impl Default for StorageConfig {
         Self {
             catalog_sync: SyncLevel::None,
             segment_sync: SyncLevel::None,
+            checksum: None,
+            repair_incomplete_checksum_tail: false,
             max_catalog_bytes: UPSTREAM_CATALOG_LIMIT,
             file_page_size: 4096,
             archive_id: NULL,
@@ -110,6 +120,7 @@ pub enum StorageError {
     RecordingActive(RecordingId),
     InvalidPosition(&'static str),
     InvalidBoundary,
+    InvalidExtension,
     BufferTooSmall { required: usize },
     Failed,
 }
@@ -131,6 +142,9 @@ impl fmt::Display for StorageError {
             Self::RecordingStopped(id) => write!(f, "recording {} has stopped", id.0),
             Self::RecordingActive(id) => write!(f, "recording {} is still active", id.0),
             Self::InvalidPosition(reason) => write!(f, "invalid recording position: {reason}"),
+            Self::InvalidExtension => {
+                f.write_str("extension image does not match recording geometry or stop")
+            }
             Self::InvalidBoundary => f.write_str("position is not the start of a recorded frame"),
             Self::BufferTooSmall { required } => {
                 write!(f, "frame buffer requires {required} bytes")
@@ -259,8 +273,13 @@ impl ArchiveStorage {
     }
 
     /// Opens a directory and recovers unfinished recordings before signaling readiness.
-    /// Opened Java archives must use the pinned modern layout and checksum-free mode.
+    /// Opened Java archives must use the pinned modern layout and matching checksum mode.
     pub fn open(directory: impl AsRef<Path>, config: StorageConfig) -> Result<Self, StorageError> {
+        if config.repair_incomplete_checksum_tail && config.checksum.is_none() {
+            return Err(StorageError::InvalidConfig(
+                "tail repair requires a checksum",
+            ));
+        }
         if config.catalog_sync.rank() < config.segment_sync.rank() {
             return Err(StorageError::InvalidConfig(
                 "catalog sync must be at least segment sync",
@@ -289,13 +308,15 @@ impl ArchiveStorage {
 
         let mut mark = Mark::claim(&directory)?;
         mark.begin(&directory, &config)?;
+        catalog_rewrite::discard_stage(&directory)?;
         let mut catalog = Catalog::open(&directory, &config)?;
+        migration::finish(&directory, &catalog, config.catalog_sync)?;
         let pending = catalog.pending_recordings()?;
         if !pending.is_empty() {
             let segments = segment::index_segments(&directory, &pending)?;
             let mut recovered = Vec::with_capacity(pending.len());
             for recording in pending {
-                let stop = segment::recover(&recording, segments.get(&recording.id))?;
+                let stop = segment::recover(&recording, segments.get(&recording.id), &config)?;
                 recovered.push((recording.id, stop));
             }
             let timestamp = epoch_ms()?;
@@ -343,7 +364,13 @@ impl ArchiveStorage {
         output: &'a mut [u8],
     ) -> Result<StoredFrame<'a>, StorageError> {
         self.check_health()?;
-        cursor.read_at(&self.directory, position, recorded_position, output)
+        cursor.read_at(
+            &self.directory,
+            position,
+            recorded_position,
+            output,
+            self.config.checksum,
+        )
     }
 
     /// Opens a cursor over a stopped recording. The reader borrows directory
@@ -354,7 +381,7 @@ impl ArchiveStorage {
             .catalog
             .recording(id)?
             .ok_or(StorageError::UnknownRecording(id))?;
-        RecordingReader::new(&self.directory, descriptor)
+        RecordingReader::new(&self.directory, descriptor, self.config.checksum)
     }
 
     /// Creates a new descriptor and first segment for the supplied stream.
@@ -381,7 +408,13 @@ impl ArchiveStorage {
         let Some(writer) = self.active.get_mut(&id) else {
             return Err(self.inactive(id));
         };
-        match writer.append(&self.directory, id, block, self.config.segment_sync) {
+        match writer.append(
+            &self.directory,
+            id,
+            block,
+            self.config.segment_sync,
+            self.config.checksum,
+        ) {
             Ok(position) => Ok(position),
             Err(error) => self.write_failure(error),
         }
