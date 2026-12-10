@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the isolated native recording candidate from its pinned Apache-2.0 source."""
+"""Build the isolated native recording and replay adapter from pinned Apache-2.0 source."""
 
 import argparse
 import hashlib

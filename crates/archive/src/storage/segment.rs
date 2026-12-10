@@ -27,10 +27,9 @@ pub struct StoredFrame<'a> {
 /// A synchronous frame cursor bounded by a stopped descriptor's position.
 pub struct RecordingReader<'a> {
     directory: &'a Path,
-    recording: RecordingDescriptor,
+    cursor: SegmentCursor,
     position: i64,
     stop: i64,
-    segment: Option<(i64, File)>,
 }
 
 impl<'a> RecordingReader<'a> {
@@ -45,8 +44,7 @@ impl<'a> RecordingReader<'a> {
             directory,
             position: recording.stream.start_position,
             stop,
-            recording,
-            segment: None,
+            cursor: SegmentCursor::new(recording),
         })
     }
 
@@ -62,10 +60,41 @@ impl<'a> RecordingReader<'a> {
         if self.position == self.stop {
             return Ok(None);
         }
+        let frame = self
+            .cursor
+            .read_at(self.directory, self.position, self.stop, output)?;
+        self.position = advance(self.position, frame.header.aligned_length()?)?;
+        Ok(Some(frame))
+    }
+}
+
+pub(crate) struct SegmentCursor {
+    recording: RecordingDescriptor,
+    segment: Option<(i64, File)>,
+}
+
+impl SegmentCursor {
+    pub(crate) fn new(recording: RecordingDescriptor) -> Self {
+        Self {
+            recording,
+            segment: None,
+        }
+    }
+
+    pub(super) fn read_at<'a>(
+        &mut self,
+        directory: &Path,
+        position: i64,
+        recorded_position: i64,
+        output: &'a mut [u8],
+    ) -> Result<StoredFrame<'a>, StorageError> {
         let stream = &self.recording.stream;
+        if position >= recorded_position {
+            return Err(FrameError::InvalidPosition.into());
+        }
         let base = segment_base_position(
             stream.start_position,
-            self.position,
+            position,
             stream.term_length,
             stream.segment_length,
         )?;
@@ -74,18 +103,18 @@ impl<'a> RecordingReader<'a> {
             .as_ref()
             .is_none_or(|(current, _)| *current != base)
         {
-            let file = File::open(segment_path(self.directory, self.recording.id, base))?;
+            let file = File::open(segment_path(directory, self.recording.id, base))?;
             self.segment = Some((base, file));
         }
         let (_, file) = self.segment.as_ref().expect("segment is open");
-        let offset = (self.position - base) as u64;
+        let offset = (position - base) as u64;
         let mut header_bytes = [0; DATA_HEADER_LENGTH];
         file.read_exact_at(&mut header_bytes, offset)?;
         let header = FrameHeader::read(&header_bytes)?;
-        validate_header(stream, header, self.position, false)?;
+        validate_header(stream, header, position, false)?;
         let aligned = header.aligned_length()?;
-        let next = advance(self.position, aligned)?;
-        if next > self.stop || offset + aligned as u64 > u64::from(stream.segment_length) {
+        let next = advance(position, aligned)?;
+        if next > recorded_position || offset + aligned as u64 > u64::from(stream.segment_length) {
             return Err(FrameError::InvalidLength.into());
         }
         let physical = if header.kind == FrameKind::Padding {
@@ -103,13 +132,11 @@ impl<'a> RecordingReader<'a> {
                 offset + DATA_HEADER_LENGTH as u64,
             )?;
         }
-        let position = self.position;
-        self.position = next;
-        Ok(Some(StoredFrame {
+        Ok(StoredFrame {
             position,
             header,
             bytes,
-        }))
+        })
     }
 }
 

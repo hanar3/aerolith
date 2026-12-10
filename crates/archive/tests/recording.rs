@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use aerolith_archive::recording::{
-    BlockPoll, ImageInfo, RecordingArchive, RecordingConfig, RecordingTransport,
+    BlockPoll, ImageInfo, RecordingArchive, RecordingConfig, RecordingTransport, ReplayCounter,
+    ReplayPublicationSpec, ReplayTransport,
 };
 use aerolith_archive::storage::{ArchiveStorage, RecordingId, StorageConfig};
 use aerolith_archive::transport::OfferOutcome;
@@ -26,6 +27,10 @@ struct State {
     reject_registration: bool,
     consumed: usize,
     next: i64,
+    replays: BTreeMap<i64, i64>,
+    replay_attempts: Vec<(i64, Vec<u8>)>,
+    replay_outcomes: VecDeque<OfferOutcome>,
+    limit: Option<ReplayCounter>,
 }
 
 #[derive(Clone)]
@@ -132,6 +137,61 @@ impl RecordingTransport for Transport {
     fn remove_counter(&mut self, counter: i64) -> io::Result<()> {
         self.0.borrow_mut().counters.remove(&counter);
         Ok(())
+    }
+}
+
+impl ReplayTransport for Transport {
+    fn open_replay(&mut self, spec: &ReplayPublicationSpec<'_>) -> io::Result<i64> {
+        let mut state = self.0.borrow_mut();
+        state.next += 1;
+        let id = state.next;
+        state.replays.insert(id, spec.position);
+        Ok(id)
+    }
+
+    fn replay_ready(&mut self, publication: i64) -> io::Result<Option<i32>> {
+        Ok(self
+            .0
+            .borrow()
+            .replays
+            .contains_key(&publication)
+            .then_some(publication as i32))
+    }
+
+    fn replay_connected(&mut self, publication: i64) -> io::Result<bool> {
+        Ok(self.0.borrow().replays.contains_key(&publication))
+    }
+
+    fn offer_replay_block(&mut self, publication: i64, block: &[u8]) -> io::Result<OfferOutcome> {
+        let mut state = self.0.borrow_mut();
+        state.replay_attempts.push((publication, block.to_vec()));
+        let outcome = state
+            .replay_outcomes
+            .pop_front()
+            .unwrap_or(OfferOutcome::Published);
+        if outcome == OfferOutcome::Published {
+            *state.replays.get_mut(&publication).unwrap() += block.len() as i64;
+        }
+        Ok(outcome)
+    }
+
+    fn offer_replay_padding(
+        &mut self,
+        publication: i64,
+        length: usize,
+    ) -> io::Result<OfferOutcome> {
+        *self.0.borrow_mut().replays.get_mut(&publication).unwrap() += (length + 32) as i64;
+        Ok(OfferOutcome::Published)
+    }
+
+    fn remove_replay(&mut self, publication: i64) -> io::Result<()> {
+        self.0.borrow_mut().replays.remove(&publication);
+        Ok(())
+    }
+
+    fn replay_counter(&mut self, id: i32) -> io::Result<Option<ReplayCounter>> {
+        assert_eq!(id, 99);
+        Ok(self.0.borrow().limit)
     }
 }
 
@@ -300,4 +360,107 @@ fn invalid_registration_gets_correlated_error_and_rejected_block_does_not_advanc
     let state = scenario.state.borrow();
     assert_eq!(state.consumed, 0);
     assert_eq!(state.counters[&88], 0);
+}
+
+fn capture_two_frames(scenario: &mut Scenario) {
+    scenario.connect();
+    scenario.tick();
+    scenario.send(4, &[1, 21, 44, 0], &[b"aeron:ipc"]);
+    scenario.tick();
+    let mut second = frame();
+    second[8..12].copy_from_slice(&64i32.to_le_bytes());
+    scenario.state.borrow_mut().blocks.extend([frame(), second]);
+    scenario.tick();
+    scenario.tick();
+}
+
+#[test]
+fn replay_retries_the_same_frame_and_never_reads_a_reused_counter_as_a_limit() {
+    let mut scenario = Scenario::new("replay-bound");
+    capture_two_frames(&mut scenario);
+    let counter = ReplayCounter {
+        registration_id: 100,
+        position: 60,
+        active: true,
+    };
+    scenario.state.borrow_mut().limit = Some(counter);
+
+    scenario.send(18, &[1, 22, 0, 0, -1, 99, 46, -1, -1], &[b"aeron:ipc"]);
+    scenario.tick();
+    scenario.tick();
+    assert!(scenario.state.borrow().replay_attempts.is_empty());
+
+    {
+        let mut state = scenario.state.borrow_mut();
+        state.limit = Some(ReplayCounter {
+            position: 64,
+            ..counter
+        });
+        state.replay_outcomes.push_back(OfferOutcome::BackPressured);
+    }
+    scenario.tick();
+    assert_eq!(
+        scenario
+            .state
+            .borrow()
+            .replays
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    scenario.tick();
+    assert_eq!(
+        scenario
+            .state
+            .borrow()
+            .replays
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [64]
+    );
+
+    scenario.state.borrow_mut().limit = Some(ReplayCounter {
+        registration_id: 101,
+        position: 128,
+        ..counter
+    });
+    scenario.tick();
+    let state = scenario.state.borrow();
+    assert_eq!(state.replay_attempts.len(), 2);
+    assert_eq!(state.replay_attempts[0], state.replay_attempts[1]);
+    assert!(state.replays.is_empty());
+}
+
+#[test]
+fn finite_length_rounds_to_a_frame_and_cancellation_is_idempotent() {
+    let mut scenario = Scenario::new("replay-finite");
+    capture_two_frames(&mut scenario);
+    scenario.send(14, &[1, 22, 2], &[]);
+    scenario.tick();
+    scenario.tick();
+
+    scenario.send(6, &[1, 23, 0, 64, 1, 45, -1, -1], &[b"aeron:ipc"]);
+    scenario.tick();
+    let id = {
+        let state = scenario.state.borrow();
+        let response = Message::decode(state.responses.last().unwrap()).unwrap();
+        assert_eq!(response.fixed(1), Some(23));
+        response.fixed(2).unwrap()
+    };
+    scenario.tick();
+    scenario.tick();
+    {
+        let state = scenario.state.borrow();
+        assert_eq!(state.replay_attempts.len(), 1);
+        assert_eq!(&state.replay_attempts[0].1[8..12], &64i32.to_le_bytes());
+        assert!(state.replays.is_empty());
+    }
+    scenario.send(7, &[1, 24, id], &[]);
+    scenario.tick();
+    let state = scenario.state.borrow();
+    let response = Message::decode(state.responses.last().unwrap()).unwrap();
+    assert_eq!(response.fixed(1), Some(24));
+    assert_eq!(response.fixed(3), Some(0));
 }

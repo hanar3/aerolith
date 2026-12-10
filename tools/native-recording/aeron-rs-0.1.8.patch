@@ -1,9 +1,162 @@
---- a/src/utils/misc.rs
-+++ b/src/utils/misc.rs
-@@ -24 +24,2 @@
--pub const CACHE_LINE_LENGTH: Index = CACHE_LINE_SIZE as Index;
-+// The cache-line padding is part of the Aeron driver ABI.
-+pub const CACHE_LINE_LENGTH: Index = 64;
+--- a/src/aeron.rs
++++ b/src/aeron.rs
+@@ -513,0 +514,20 @@
++    /// Cancel a subscription registration before the owner acquires its handle.
++    pub fn cancel_subscription(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_subscription(id, Vec::new())
++    }
++
++    /// Cancel a publication registration before the owner acquires its handle.
++    pub fn cancel_publication(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_publication(id)
++    }
++
++    /// Cancel an exclusive publication registration before it is ready.
++    pub fn cancel_exclusive_publication(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_exclusive_publication(id)
++    }
++
++    /// Cancel a counter registration before the owner acquires its handle.
++    pub fn cancel_counter(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_counter(id)
++    }
++
+--- a/src/command/control_protocol_events.rs
++++ b/src/command/control_protocol_events.rs
+@@ -50 +50 @@
+-    ResponseOnUnavailableCounter = 0xF9,
++    ResponseOnUnavailableCounter = 0xF09,
+@@ -51,0 +52,2 @@
++    ResponseOnStaticCounter = 0xF0B,
++    ResponseOnNextAvailableSessionId = 0xF0D,
+@@ -94,0 +97,2 @@
++            0xF0B => Self::ResponseOnStaticCounter,
++            0xF0D => Self::ResponseOnNextAvailableSessionId,
+--- a/src/counter.rs
++++ b/src/counter.rs
+@@ -72,0 +73,5 @@
++    /// Publish the new counter value with release ordering.
++    pub fn set_release(&self, value: i64) {
++        self.atomic_counter.set_ordered(value);
++    }
++
+--- a/src/driver_listener_adapter.rs
++++ b/src/driver_listener_adapter.rs
+@@ -193,0 +194,3 @@
++                // This client never issues these commands. The CnC broadcast also
++                // includes responses addressed to other clients of the driver.
++                AeronCommand::ResponseOnStaticCounter | AeronCommand::ResponseOnNextAvailableSessionId => {}
+--- a/src/exclusive_publication.rs
++++ b/src/exclusive_publication.rs
+@@ -116 +116,3 @@
+-        let raw_tail = appenders[0].raw_tail();
++        let term_count = log_buffer_descriptor::active_term_count(&log_md_buffer);
++        let active_partition_index = log_buffer_descriptor::index_by_term_count(i64::from(term_count));
++        let raw_tail = appenders[active_partition_index as usize].raw_tail();
+@@ -132,2 +134,2 @@
+-            active_partition_index: 0,
+-            term_begin_position: 0,
++            active_partition_index,
++            term_begin_position: i64::from(term_count) * i64::from(log_buffers.atomic_buffer(0).capacity()),
+@@ -505,0 +508,92 @@
++    /// Publish recorded frames into the current term, rewriting publication identity.
++    pub fn offer_recorded_block(&mut self, block: &[u8]) -> Result<i64, AeronError> {
++        let header_length = data_frame_header::LENGTH as usize;
++        let length = Index::try_from(block.len()).map_err(|_| IllegalStateError::LengthOverflow(i32::MAX))?;
++        self.check_recorded_capacity(length)?;
++
++        // Validate every input frame before exposing any metadata to the driver.
++        let mut cursor = 0;
++        while cursor < block.len() {
++            let frame = block.get(cursor..).filter(|frame| frame.len() >= header_length)
++                .ok_or(IllegalStateError::LengthOverflow(length))?;
++            let frame_length = i32::from_le_bytes(frame[..4].try_into().expect("frame length"));
++            let term_offset = i32::from_le_bytes(frame[8..12].try_into().expect("term offset"));
++            let term_id = i32::from_le_bytes(frame[20..24].try_into().expect("term id"));
++            if frame_length < header_length as i32
++                || frame_length as usize > frame.len()
++                || frame[4] != data_frame_header::CURRENT_VERSION
++                || u16::from_le_bytes([frame[6], frame[7]]) != data_frame_header::HDR_TYPE_DATA
++                || term_offset != self.term_offset + cursor as i32
++                || term_id != self.term_id
++            {
++                return Err(IllegalStateError::LengthOverflow(frame_length).into());
++            }
++            cursor += crate::utils::bit_utils::align(frame_length, frame_descriptor::FRAME_ALIGNMENT) as usize;
++        }
++        if cursor != block.len() {
++            return Err(IllegalStateError::LengthOverflow(length).into());
++        }
++
++        let buffer = self.appenders[self.active_partition_index as usize].term_buffer();
++        let end = self.term_offset + length;
++        self.set_recorded_tail(end);
++        // Driver readers enter at the first committed header. Keep its length
++        // unpublished until the rest of the block and identity are visible.
++        buffer.put_bytes(self.term_offset + 4, &block[4..]);
++        let mut cursor = 0;
++        while cursor < block.len() {
++            let frame_length = i32::from_le_bytes(block[cursor..cursor + 4].try_into().expect("frame length"));
++            let offset = self.term_offset + cursor as i32;
++            buffer.put::<i32>(offset + *data_frame_header::SESSION_ID_FIELD_OFFSET, self.session_id.to_le());
++            buffer.put::<i32>(offset + *data_frame_header::STREAM_ID_FIELD_OFFSET, self.stream_id.to_le());
++            cursor += crate::utils::bit_utils::align(frame_length, frame_descriptor::FRAME_ALIGNMENT) as usize;
++        }
++        let first_length = i32::from_le_bytes(block[..4].try_into().expect("frame length"));
++        frame_descriptor::set_frame_length_ordered(&buffer, self.term_offset, first_length.to_le());
++        self.new_position(end)
++    }
++
++    /// Publish a padding frame, accounting for the full stored position.
++    pub fn append_recorded_padding(&mut self, payload_length: Index) -> Result<i64, AeronError> {
++        if payload_length < 0 {
++            return Err(IllegalStateError::LengthOverflow(payload_length).into());
++        }
++        let frame_length = payload_length.checked_add(data_frame_header::LENGTH)
++            .ok_or(IllegalStateError::LengthOverflow(payload_length))?;
++        self.check_recorded_capacity(frame_length)?;
++        let buffer = self.appenders[self.active_partition_index as usize].term_buffer();
++        let end = self.term_offset + frame_length;
++        self.set_recorded_tail(end);
++        self.header_writer.write(&buffer, self.term_offset, frame_length, self.term_id);
++        frame_descriptor::set_frame_type(&buffer, self.term_offset, data_frame_header::HDR_TYPE_PAD.to_le());
++        frame_descriptor::set_frame_length_ordered(&buffer, self.term_offset, frame_length.to_le());
++        self.new_position(end)
++    }
++
++    fn check_recorded_capacity(&mut self, length: Index) -> Result<(), AeronError> {
++        if self.is_closed() {
++            return Err(AeronError::PublicationClosed);
++        }
++        if self.term_offset == self.term_buffer_length() {
++            // Rotation advances the term but consumes none of the input block.
++            return self.new_position(-1).map(|_| ());
++        }
++        if length < data_frame_header::LENGTH
++            || length % frame_descriptor::FRAME_ALIGNMENT != 0
++            || length > self.term_buffer_length() - self.term_offset
++        {
++            return Err(IllegalStateError::LengthOverflow(length).into());
++        }
++        let position = self.term_begin_position + i64::from(self.term_offset);
++        if position >= self.publication_limit.get_volatile() {
++            return Err(self.back_pressure_status(position, length));
++        }
++        Ok(())
++    }
++
++    fn set_recorded_tail(&self, offset: Index) {
++        let tail = (i64::from(self.term_id) << 32) | i64::from(offset as u32);
++        self.log_meta_data_buffer
++            .put_ordered::<i64>(*log_buffer_descriptor::TERM_TAIL_COUNTER_OFFSET + self.active_partition_index * 8, tail);
++    }
++
+@@ -571 +665 @@
+-        let next_term_id = self.term_id + 1;
++        let next_term_id = self.term_id.wrapping_add(1);
+@@ -578 +672 @@
+-        let term_count = next_term_id - self.initial_term_id;
++        let term_count = next_term_id.wrapping_sub(self.initial_term_id);
 --- a/src/image.rs
 +++ b/src/image.rs
 @@ -679,20 +679,41 @@
@@ -68,46 +221,9 @@
 +        log_buffer_descriptor::mtu_length(
 +            &self.log_buffers.atomic_buffer(log_buffer_descriptor::LOG_META_DATA_SECTION_INDEX)
 +        )
---- a/src/counter.rs
-+++ b/src/counter.rs
-@@ -72,0 +73,5 @@
-+    /// Publish the new counter value with release ordering.
-+    pub fn set_release(&self, value: i64) {
-+        self.atomic_counter.set_ordered(value);
-+    }
-+
---- a/src/aeron.rs
-+++ b/src/aeron.rs
-@@ -513,0 +514,15 @@
-+    /// Cancel a subscription registration before the owner acquires its handle.
-+    pub fn cancel_subscription(&mut self, id: i64) -> Result<(), AeronError> {
-+        self.conductor.lock().expect("Mutex poisoned").release_subscription(id, Vec::new())
-+    }
-+
-+    /// Cancel a publication registration before the owner acquires its handle.
-+    pub fn cancel_publication(&mut self, id: i64) -> Result<(), AeronError> {
-+        self.conductor.lock().expect("Mutex poisoned").release_publication(id)
-+    }
-+
-+    /// Cancel a counter registration before the owner acquires its handle.
-+    pub fn cancel_counter(&mut self, id: i64) -> Result<(), AeronError> {
-+        self.conductor.lock().expect("Mutex poisoned").release_counter(id)
-+    }
-+
---- a/src/command/control_protocol_events.rs
-+++ b/src/command/control_protocol_events.rs
-@@ -50 +50 @@
--    ResponseOnUnavailableCounter = 0xF9,
-+    ResponseOnUnavailableCounter = 0xF09,
-@@ -51,0 +52,2 @@
-+    ResponseOnStaticCounter = 0xF0B,
-+    ResponseOnNextAvailableSessionId = 0xF0D,
-@@ -94,0 +97,2 @@
-+            0xF0B => Self::ResponseOnStaticCounter,
-+            0xF0D => Self::ResponseOnNextAvailableSessionId,
---- a/src/driver_listener_adapter.rs
-+++ b/src/driver_listener_adapter.rs
-@@ -193,0 +194,3 @@
-+                // This client never issues these commands. The CnC broadcast also
-+                // includes responses addressed to other clients of the driver.
-+                AeronCommand::ResponseOnStaticCounter | AeronCommand::ResponseOnNextAvailableSessionId => {}
+--- a/src/utils/misc.rs
++++ b/src/utils/misc.rs
+@@ -24 +24,2 @@
+-pub const CACHE_LINE_LENGTH: Index = CACHE_LINE_SIZE as Index;
++// The cache-line padding is part of the Aeron driver ABI.
++pub const CACHE_LINE_LENGTH: Index = 64;

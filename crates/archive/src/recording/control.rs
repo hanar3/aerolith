@@ -16,6 +16,10 @@ const CONTROL_RESPONSE: u16 = 1;
 const CLOSE_SESSION: u16 = 3;
 const START_RECORDING: u16 = 4;
 const STOP_RECORDING: u16 = 5;
+const REPLAY: u16 = 6;
+const STOP_REPLAY: u16 = 7;
+const BOUNDED_REPLAY: u16 = 18;
+const STOP_ALL_REPLAYS: u16 = 19;
 const RECORDING_POSITION: u16 = 12;
 const STOP_SUBSCRIPTION: u16 = 14;
 const STOP_POSITION: u16 = 15;
@@ -119,6 +123,29 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 self.stop_command(session, correlation, id)?;
             }
             STOP_SUBSCRIPTION => self.stop_command(session, correlation, Some(scalar(2)))?,
+            REPLAY | BOUNDED_REPLAY => {
+                let bounded = template == BOUNDED_REPLAY;
+                let shift = usize::from(bounded);
+                self.start_replay(super::replay::Request {
+                    session,
+                    correlation,
+                    id: RecordingId(scalar(2)),
+                    position: scalar(3),
+                    length: scalar(4),
+                    channel: channel(message),
+                    stream_id: scalar(5 + shift) as i32,
+                    file_io_limit: scalar(6 + shift) as i32,
+                    counter_id: bounded.then(|| scalar(5) as i32),
+                })?;
+            }
+            STOP_REPLAY => {
+                self.stop_replay(scalar(2))?;
+                self.reply(session, correlation, NULL, 0, "");
+            }
+            STOP_ALL_REPLAYS => {
+                self.stop_all_replays(RecordingId(scalar(2)))?;
+                self.reply(session, correlation, NULL, 0, "");
+            }
             START_POSITION | RECORDING_POSITION | STOP_POSITION | MAX_RECORDED_POSITION => {
                 let id = RecordingId(scalar(2));
                 if let Some(recording) = self.storage.recording(id)? {

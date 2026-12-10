@@ -1,6 +1,9 @@
 //! Caller-driven recording and the minimal Aeron Archive control protocol.
 
 mod control;
+mod replay;
+
+pub use replay::{ReplayCounter, ReplayPublicationSpec, ReplayTransport};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -29,7 +32,7 @@ pub struct ImageInfo {
 
 /// Subscriptions, images, publications and counters are adapter-owned.
 /// IDs remain valid until the corresponding remove operation.
-pub trait RecordingTransport {
+pub trait RecordingTransport: ReplayTransport {
     fn drive(&mut self) -> io::Result<usize> {
         Ok(0)
     }
@@ -81,6 +84,7 @@ pub struct RecordingConfig {
     pub control_channel: String,
     pub control_stream_id: i32,
     pub max_recordings: usize,
+    pub max_replays: usize,
     pub max_control_sessions: usize,
     pub segment_length: u32,
     pub response_timeout: Duration,
@@ -92,6 +96,7 @@ impl Default for RecordingConfig {
             control_channel: "aeron:ipc?term-length=64k".into(),
             control_stream_id: 10,
             max_recordings: 20,
+            max_replays: 20,
             max_control_sessions: 20,
             segment_length: 128 * 1024 * 1024,
             response_timeout: Duration::from_secs(5),
@@ -175,6 +180,8 @@ pub struct RecordingArchive<T> {
     config: RecordingConfig,
     control: i64,
     next_session: i64,
+    next_replay: u32,
+    replays: Vec<replay::Replay>,
     sessions: BTreeMap<i64, Session>,
     subscriptions: BTreeMap<i64, Subscription>,
     recordings: BTreeMap<(i64, i64), Recording>,
@@ -195,6 +202,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
     ) -> Result<Self, RecordingError> {
         if storage.archive_id() < 0
             || config.max_recordings == 0
+            || config.max_replays == 0
             || config.max_control_sessions == 0
             || !valid_term_length(config.segment_length)
             || config.response_timeout.is_zero()
@@ -212,6 +220,8 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             config,
             control,
             next_session: 1,
+            next_replay: 1,
+            replays: Vec::new(),
             sessions: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             recordings: BTreeMap::new(),
@@ -231,11 +241,13 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let driver = self.transport.drive()?;
         let requests = self.poll_requests()?;
         let recordings = self.poll_recordings()?;
+        let replays = self.poll_replays()?;
         let responses = self.flush_responses()?;
-        Ok(driver + requests + recordings + responses)
+        Ok(driver + requests + recordings + replays + responses)
     }
 
     pub fn shutdown(mut self) -> Result<(), RecordingError> {
+        self.stop_all_replays(RecordingId(NULL))?;
         self.storage.close()?;
         for (_, recording) in self.recordings {
             self.transport.remove_counter(recording.counter)?;

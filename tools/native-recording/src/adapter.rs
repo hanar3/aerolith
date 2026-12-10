@@ -7,13 +7,17 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use aerolith_archive::recording::{BlockPoll, ImageInfo, RecordingTransport};
+use aerolith_archive::recording::{
+    BlockPoll, ImageInfo, RecordingTransport, ReplayCounter, ReplayPublicationSpec, ReplayTransport,
+};
 use aerolith_archive::transport::OfferOutcome;
 use aeron_rs::aeron::Aeron;
 use aeron_rs::concurrent::atomic_buffer::AtomicBuffer;
+use aeron_rs::concurrent::counters::{CountersReader, RECORD_ALLOCATED, RECORD_UNUSED};
 use aeron_rs::concurrent::logbuffer::header::Header;
 use aeron_rs::context::Context;
 use aeron_rs::counter::Counter;
+use aeron_rs::exclusive_publication::ExclusivePublication;
 use aeron_rs::publication::Publication;
 use aeron_rs::subscription::Subscription;
 use aeron_rs::utils::errors::{AeronError, GenericError};
@@ -23,11 +27,13 @@ const END: u8 = 0x40;
 
 type SubscriptionHandle = Arc<Mutex<Subscription>>;
 type PublicationHandle = Arc<Mutex<Publication>>;
+type ReplayHandle = Arc<Mutex<ExclusivePublication>>;
 
 pub struct NativeTransport {
     // Drop handles before the owning Aeron client.
     subscriptions: BTreeMap<i64, Option<SubscriptionHandle>>,
     publications: BTreeMap<i64, Option<PublicationHandle>>,
+    replays: BTreeMap<i64, Option<ReplayHandle>>,
     counters: BTreeMap<i64, Option<Arc<Counter>>>,
     fragments: BTreeMap<(i64, i64), Vec<u8>>,
     client: Aeron,
@@ -50,6 +56,7 @@ impl NativeTransport {
         Ok(Self {
             subscriptions: BTreeMap::new(),
             publications: BTreeMap::new(),
+            replays: BTreeMap::new(),
             counters: BTreeMap::new(),
             fragments: BTreeMap::new(),
             client,
@@ -83,6 +90,23 @@ impl NativeTransport {
                 Err(AeronError::PublicationNotReady(_)) => {}
                 Err(error) => {
                     self.publications.remove(&id);
+                    return Err(driver(error));
+                }
+            }
+        }
+        Ok(entry.clone())
+    }
+
+    fn replay_handle(&mut self, id: i64) -> io::Result<Option<ReplayHandle>> {
+        let entry = self.replays.get_mut(&id).ok_or_else(unknown)?;
+        if entry.is_none() {
+            match self.client.find_exclusive_publication(id) {
+                Ok(handle) => *entry = Some(handle),
+                Err(AeronError::Generic(GenericError::ExclusivePublicationNotReadyYet {
+                    ..
+                })) => {}
+                Err(error) => {
+                    self.replays.remove(&id);
                     return Err(driver(error));
                 }
             }
@@ -263,15 +287,7 @@ impl RecordingTransport for NativeTransport {
             .ok_or_else(|| io::Error::other("control response too long"))?;
         bytes.copy_from_slice(message);
         // The adapter owns the scratch bytes until the synchronous offer returns.
-        match lock(&handle)?.offer(AtomicBuffer::wrap_slice(bytes)) {
-            Ok(_) => Ok(OfferOutcome::Published),
-            Err(AeronError::NotConnected) => Ok(OfferOutcome::NotConnected),
-            Err(AeronError::BackPressured) => Ok(OfferOutcome::BackPressured),
-            Err(AeronError::AdminAction) => Ok(OfferOutcome::AdminAction),
-            Err(AeronError::PublicationClosed) => Ok(OfferOutcome::Closed),
-            Err(AeronError::MaxPositionExceeded) => Ok(OfferOutcome::MaxPositionExceeded),
-            Err(error) => Err(driver(error)),
-        }
+        outcome(lock(&handle)?.offer(AtomicBuffer::wrap_slice(bytes)))
     }
 
     fn remove_publication(&mut self, publication: i64) -> io::Result<()> {
@@ -326,6 +342,142 @@ impl RecordingTransport for NativeTransport {
             }
         }
         Ok(())
+    }
+}
+
+impl ReplayTransport for NativeTransport {
+    fn open_replay(&mut self, spec: &ReplayPublicationSpec<'_>) -> io::Result<i64> {
+        let channel = replay_channel(spec)?;
+        let id = self
+            .client
+            .add_exclusive_publication(CString::new(channel)?, spec.stream_id)
+            .map_err(driver)?;
+        self.replays.insert(id, None);
+        Ok(id)
+    }
+
+    fn replay_ready(&mut self, publication: i64) -> io::Result<Option<i32>> {
+        self.replay_handle(publication)?
+            .map(|handle| Ok(lock(&handle)?.session_id()))
+            .transpose()
+    }
+
+    fn replay_connected(&mut self, publication: i64) -> io::Result<bool> {
+        let Some(handle) = self.replay_handle(publication)? else {
+            return Ok(false);
+        };
+        Ok(lock(&handle)?.is_connected())
+    }
+
+    fn offer_replay_block(&mut self, publication: i64, block: &[u8]) -> io::Result<OfferOutcome> {
+        let Some(handle) = self.replay_handle(publication)? else {
+            return Ok(OfferOutcome::NotConnected);
+        };
+        outcome(lock(&handle)?.offer_recorded_block(block))
+    }
+
+    fn offer_replay_padding(
+        &mut self,
+        publication: i64,
+        length: usize,
+    ) -> io::Result<OfferOutcome> {
+        let Some(handle) = self.replay_handle(publication)? else {
+            return Ok(OfferOutcome::NotConnected);
+        };
+        outcome(
+            lock(&handle)?
+                .append_recorded_padding(i32::try_from(length).map_err(io::Error::other)?),
+        )
+    }
+
+    fn remove_replay(&mut self, publication: i64) -> io::Result<()> {
+        if self.replays.contains_key(&publication) {
+            let _handle = self.replay_handle(publication)?;
+            if let Some(None) = self.replays.remove(&publication) {
+                self.client
+                    .cancel_exclusive_publication(publication)
+                    .map_err(driver)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_counter(&mut self, id: i32) -> io::Result<Option<ReplayCounter>> {
+        let counters = self.client.counters_reader().map_err(driver)?;
+        // The candidate's max_counter_id is a slot count. Check both endpoints
+        // before reading the values buffer and bind the value to its registration.
+        if id < 0 || id >= counters.max_counter_id() {
+            return Ok(None);
+        }
+        let state = counters.counter_state(id).map_err(driver)?;
+        if state == RECORD_UNUSED {
+            return Ok(None);
+        }
+        // The pinned driver puts registration ID after the 8-byte counter value.
+        let offset = CountersReader::counter_offset(id) + 8;
+        let values = counters.values_buffer();
+        let registration_id = values.get_volatile::<i64>(offset);
+        let position = counters.counter_value(id).map_err(driver)? as i64;
+        if counters.counter_state(id).map_err(driver)? != state
+            || values.get_volatile::<i64>(offset) != registration_id
+        {
+            return Ok(None);
+        }
+        Ok(Some(ReplayCounter {
+            registration_id,
+            position,
+            active: state == RECORD_ALLOCATED,
+        }))
+    }
+}
+
+fn replay_channel(spec: &ReplayPublicationSpec<'_>) -> io::Result<String> {
+    use std::fmt::Write;
+    let (media, query) = spec.channel.split_once('?').unwrap_or((spec.channel, ""));
+    let mut channel = format!("{media}?");
+    let mut linger = false;
+    for parameter in query.split('|').filter(|parameter| !parameter.is_empty()) {
+        let (key, _) = parameter.split_once('=').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid replay channel parameter",
+            )
+        })?;
+        if !matches!(
+            key,
+            "init-term-id" | "term-id" | "term-offset" | "term-length" | "mtu"
+        ) {
+            channel.push_str(parameter);
+            channel.push('|');
+            linger |= key == "linger";
+        }
+    }
+    if !linger {
+        channel.push_str("linger=5000000000|");
+    }
+    let term_length = i64::from(spec.term_length);
+    let term_id = spec
+        .initial_term_id
+        .wrapping_add((spec.position / term_length) as i32);
+    let offset = spec.position % term_length;
+    write!(
+        channel,
+        "init-term-id={}|term-id={term_id}|term-offset={offset}|term-length={term_length}|mtu={}",
+        spec.initial_term_id, spec.mtu_length
+    )
+    .map_err(io::Error::other)?;
+    Ok(channel)
+}
+
+fn outcome<T>(result: Result<T, AeronError>) -> io::Result<OfferOutcome> {
+    match result {
+        Ok(_) => Ok(OfferOutcome::Published),
+        Err(AeronError::NotConnected) => Ok(OfferOutcome::NotConnected),
+        Err(AeronError::BackPressured) => Ok(OfferOutcome::BackPressured),
+        Err(AeronError::AdminAction) => Ok(OfferOutcome::AdminAction),
+        Err(AeronError::PublicationClosed) => Ok(OfferOutcome::Closed),
+        Err(AeronError::MaxPositionExceeded) => Ok(OfferOutcome::MaxPositionExceeded),
+        Err(error) => Err(driver(error)),
     }
 }
 

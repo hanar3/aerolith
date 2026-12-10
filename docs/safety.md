@@ -2,6 +2,8 @@
 
 The production crates forbid unsafe Rust and the first-party unsafe inventory is empty. The standalone native probe reaches unsafe code through its experimental dependency and is outside the production workspace. The experimental M3 adapter introduces no first-party unsafe blocks. Its dependency borrows only a committed fragment or block, with offset and length bounded by the term, while its owner keeps the image and subscription alive and withholds the subscriber position update until the callback succeeds. The patch also fixes the candidate's driver-layout constant. The adapter still inherits upstream mapping, aliasing and atomic code that requires review before production adoption.
 
+M4 adds raw replay through the same experimental dependency with no new unsafe blocks. The exclusive publication owner validates term identity, offset and frame bounds before writing. It copies the frame and replaces publication identity before releasing the first frame length to the driver. Padding publishes its header and advances its logical extent. The core changes its replay position only after a successful offer. Stop and completion release the cursor and publication. The driver integration covers term rotation and fragment visibility. Shared-memory lifetime and aliasing review remains part of production qualification.
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |

@@ -20,6 +20,7 @@ use aerolith_codec::frame::{FrameError, segment_base_position};
 use catalog::Catalog;
 use mark::Mark;
 use segment::ActiveRecording;
+pub(crate) use segment::SegmentCursor;
 pub use segment::{RecordingReader, StoredFrame};
 
 const NULL: i64 = -1;
@@ -311,6 +312,16 @@ impl ArchiveStorage {
         limit: usize,
     ) -> impl Iterator<Item = Result<RecordingDescriptor, StorageError>> + '_ {
         self.catalog.recordings_from(id, limit)
+    }
+
+    pub(crate) fn read_replay_frame<'a>(
+        &self,
+        cursor: &mut SegmentCursor,
+        position: i64,
+        recorded_position: i64,
+        output: &'a mut [u8],
+    ) -> Result<StoredFrame<'a>, StorageError> {
+        cursor.read_at(&self.directory, position, recorded_position, output)
     }
 
     /// Opens a cursor over a stopped recording. The reader borrows directory

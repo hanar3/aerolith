@@ -199,4 +199,26 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/recording_interop.py \
   --reader target/debug/examples/storage_handoff
 ```
 
-The M3 control subset is for trusted callers. Authentication, authorization, separate recording-event publications, channel option parity, extension, and additional runtime modes remain open. The experimental adapter's unsafe dependency, driver fault handling, Linux and multi-host execution, and native raw replay publication still require qualification. M3 establishes recording interoperability for the exercised paths.
+The M3 control subset is for trusted callers. Authentication, authorization, separate recording-event publications, channel option parity, extension, and additional runtime modes remain open. The experimental adapter's unsafe dependency, driver fault handling, Linux and multi-host execution still require qualification.
+
+## M4 replay verification
+
+The unmodified Java Archive client passed the replay cases below through the experimental Rust adapter, with both pinned Aeron 1.54.3 Media Drivers on ARM64 macOS. The Rust service and client adapter use an external driver process. The native adapter binary links system libraries only.
+
+| Scenario | Observed result |
+| --- | --- |
+| Finite IPC and snapshot UDP loopback replay | Two concurrent replays preserve payload and positions. The IPC replay starts in the second term. UDP replays across the boundary. An aligned offset inside a frame returns `INVALID_POSITION`. |
+| Counter-bounded replay | Raising the actual Media Driver counter releases the next frame. Deterministic tests cover a partial frame bound and rejection of a recycled counter identity. |
+| Active follow and exact frame data | Follow starts while the recording is empty. After source padding and rotation it preserves payload, reserved values, fragment flags and positions. Replay reports EOS at the final recording position. |
+| Cancellation and backpressure | A cancelled image closes while another replay continues. Repeated stop succeeds. A slow IPC consumer fills the publication window, then drains 256 ordered frames at exact positions. Deterministic failed offers retry the same bytes and position. |
+
+Follow the M3 build steps, then exercise recording and replay together.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/recording_interop.py --replay \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --aeronmd /path/to/aeronmd --recorder tools/native-recording/target/debug/aerolith-native-recording \
+  --reader target/debug/examples/storage_handoff
+```
+
+M4 uses checksum-free storage and publishes one frame per replay per duty cycle. Replay tokens and response-mode channels remain M5. Extension handoff, checksums, replay merge, replication, sustained slow-consumer and recycled-counter stress, Linux, and multi-host operation remain open. Throughput and tail latency are unmeasured. [Pinned ReplaySession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplaySession.java) · [Pinned CreateReplayPublicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/CreateReplayPublicationSession.java)

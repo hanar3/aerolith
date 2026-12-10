@@ -10,7 +10,7 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ReplaySessionTest.shouldNotReplayPartialUnalignedDataFromFile` | `replay_rejects_partial_unaligned_frame` | No partial frame reaches the publication | Pending. Preserve exact upstream outcome. |
 | `ReplaySessionTest.shouldNotWritePaddingIfOfferBlockFails` | `replay_retries_block_before_advancing_or_appending_padding` | Position and padding ordering under failed offer | Partial. The Rust contract test passes with an injected adapter. Upstream session setup and real publication remain pending. |
 | `ReplaySessionTest.shouldDoCrcForEachDataFrame` | `replay_checksums_each_data_frame` | Multi-frame per-frame checksums and output | Pending. Retain fixture coverage and checksum mode. |
-| `ArchiveReplayTest.shouldNotExitWhenFollowingAnEmptyLiveRecording` | `follow_empty_active_recording` | Empty active recording remains followable | Pending. Wait for explicit handshake and progress, then verify data. |
+| `ArchiveReplayTest.shouldNotExitWhenFollowingAnEmptyLiveRecording` | `ReplayInterop.active` | Empty active recording remains followable | Verified with the unmodified Java client and both pinned drivers. The fixture also checks padding, fragments and final EOS. |
 | `ArchiveAuthenticationTest.shouldBeAbleToRecordWithAuthenticateOnChallengeResponse` | `challenge_auth_then_record` | Credentials, session responses and recording outcome | Pending. Use unmodified Java client first. |
 | `ManageRecordingHistoryTest.shouldDetachThenAttachWhenStartNotSegmentAligned` | `detach_attach_late_join` | Start position and segment prefix handling | Pending. Compare directory and replay bytes. |
 | `ReplicateRecordingTest.shouldReplicateLiveRecordingAndStopAtSpecifiedPosition` | `replicate_live_to_limit` | Exact fence, descriptor and signals for each upstream variant | Pending. Exercise Java→Rust and Rust→Java when both roles exist. |
@@ -38,6 +38,14 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 - `recording_signals_and_progress_follow_storage_through_backpressure_and_auto_stop` exercises the same service with a deterministic adapter and checks response ordering and completion.
 - `invalid_registration_gets_correlated_error_and_rejected_block_does_not_advance` injects an asynchronous registration failure and malformed frame. The control error retains the request correlation and the invalid frame advances neither subscriber nor recording position.
 - Full upstream test ports, reference C client sessions, Linux execution and production adapter fault testing remain pending.
+
+## M4 replay evidence
+
+| Upstream behavior | Rust or interoperability test | Status and differences |
+| --- | --- | --- |
+| `ArchiveReplayTest.shouldNotErrorOnReplayThatHasAlreadyStopped` and `AeronCArchiveTest.shouldRecordAndCancelReplayEarly` | `ReplayInterop.active`, `finite_length_rounds_to_a_frame_and_cancellation_is_idempotent` | Partial scenario mapping. Repeated stop succeeds and a cancelled image closes while a second live replay continues. This fixture uses the Java client with both drivers. |
+| `ReplaySessionTest.shouldNotWritePaddingIfOfferBlockFails` | `replay_retries_the_same_frame_and_never_reads_a_reused_counter_as_a_limit`, `ReplayInterop.active`, and `ReplayInterop.slowConsumer` | Partial. Rust forces a failed data offer and observes a byte-identical retry. The real fixtures cover term padding, position and fragment flags, and pause and resume under IPC flow control with exact sequence and positions. |
+| `AeronCArchiveTest.shouldRecordThenBoundedReplay` | `ReplayInterop.stopped` and the deterministic counter test above | Partial. The Java fixture raises a real replay counter between frames. Rust injects a partial frame bound and counter reuse. The reference C Archive client scenario remains pending. |
 
 ## Verification approach
 

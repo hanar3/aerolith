@@ -32,13 +32,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ["jdk", "jar", "aeronmd", "recorder", "reader"]:
         parser.add_argument(f"--{argument}", type=Path, required=True)
+    parser.add_argument("--replay", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aerolith-recording-") as directory:
         root = Path(directory)
         classpath = os.pathsep.join((str(root), str(args.jar)))
         java = [args.jdk / "bin/java", "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
-        source = Path(__file__).with_name("RecordingInterop.java")
-        subprocess.run([args.jdk / "bin/javac", "-cp", args.jar, "-d", root, source],
+        sources = [Path(__file__).with_name("RecordingInterop.java")]
+        if args.replay:
+            sources.append(Path(__file__).with_name("ReplayInterop.java"))
+        subprocess.run([args.jdk / "bin/javac", "-cp", args.jar, "-d", root, *sources],
                        check=True, timeout=25)
         for name in ["Java", "C"]:
             driver_dir = root / (name + "-driver")
@@ -61,6 +64,9 @@ def main():
                         ports = [str(sock.getsockname()[1]) for sock in (first, second)]
                     subprocess.run(java + ["-cp", classpath, "RecordingInterop", driver_dir, *ports],
                                    check=True, timeout=30)
+                    if args.replay:
+                        subprocess.run(java + ["-cp", classpath, "ReplayInterop", driver_dir, ports[0]],
+                                       check=True, timeout=45)
                     server.communicate(input="\n", timeout=10)
                     if server.returncode != 0:
                         raise RuntimeError("Rust recording service did not shut down cleanly")
@@ -76,6 +82,9 @@ def main():
                 raise RuntimeError(f"{name} driver rollover produced incorrect segment bytes")
             print(f"{name} driver: IPC, UDP, spy, multi-image capture, rollover and auto-stop passed.",
                   flush=True)
+            if args.replay:
+                print(f"{name} driver: finite, bounded and live replay, cancellation and slow-consumer resume passed.",
+                      flush=True)
 
 
 if __name__ == "__main__":
