@@ -1,0 +1,63 @@
+name: M9 matched Archive benchmark
+
+on:
+  push:
+    branches: ['codex/m9-benchmark']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archive-throughput:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AERON_REVISION: eb673942a2e9f8e24978be56c38357b41f2c250f
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build pinned Aeron and release Rust adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup override set 1.92.0
+          git init "$RUNNER_TEMP/aeron"
+          git -C "$RUNNER_TEMP/aeron" fetch --depth=1 https://github.com/aeron-io/aeron.git "$AERON_REVISION"
+          git -C "$RUNNER_TEMP/aeron" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/aeron" rev-parse HEAD)" = "$AERON_REVISION"
+          (cd "$RUNNER_TEMP/aeron" && ./gradlew :aeron-all:shadowJar --no-daemon)
+          curl --fail --silent --show-error --location https://static.crates.io/crates/aeron-rs/aeron-rs-0.1.8.crate -o "$RUNNER_TEMP/aeron-rs.crate"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/native-target" python3 tools/native-recording/build.py "$RUNNER_TEMP/aeron-rs.crate" --release
+          cargo test --locked --workspace
+      - name: Collect machine metadata and matched trials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          {
+            printf 'aerolith=%s\naeron=%s\n' "$GITHUB_SHA" "$AERON_REVISION"
+            uname -a
+            cat /etc/os-release
+            lscpu
+            findmnt -T "$RUNNER_TEMP"
+            rustc -Vv
+            java -version
+            sha256sum "$RUNNER_TEMP/aeron/aeron-all/build/libs/aeron-all-1.54.3.jar"
+          } > results/environment.txt 2>&1
+          python3 tools/reference/benchmark_archive.py \
+            --jdk "$JAVA_HOME" \
+            --jar "$RUNNER_TEMP/aeron/aeron-all/build/libs/aeron-all-1.54.3.jar" \
+            --native "$RUNNER_TEMP/native-target/release/aerolith-native-recording" \
+            --scratch "$RUNNER_TEMP" > results/throughput.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m9-throughput
+          path: results/

@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("crate", type=Path, help="crates.io aeron-rs 0.1.8 package")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     crate = args.crate.resolve()
     expected = "a93cb320ebba0d7eab67be641a842e460209b66ab2f8751a2f090f39a09ddc78"
@@ -28,6 +29,8 @@ def main():
         subprocess.run(["patch", "-p1", "-i", patch], cwd=source, check=True)
         command = ["cargo", "build", "--locked", "--manifest-path", tool / "Cargo.toml",
                    "--config", f"patch.crates-io.aeron-rs.path={json.dumps(str(source))}"]
+        if args.release:
+            command.append("--release")
         if args.offline:
             command.append("--offline")
         subprocess.run(command, check=True)

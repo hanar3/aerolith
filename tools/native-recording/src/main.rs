@@ -39,13 +39,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(std::env::VarError::NotPresent) => None,
         _ => return Err("AEROLITH_CHECKSUM must be crc32 or crc32c".into()),
     };
+    let sync = match std::env::var("AEROLITH_SYNC").as_deref() {
+        Ok("none") => SyncLevel::None,
+        Ok("data") | Err(std::env::VarError::NotPresent) => SyncLevel::Data,
+        _ => return Err("AEROLITH_SYNC must be none or data".into()),
+    };
     let storage = ArchiveStorage::open(
         archive,
         StorageConfig {
             archive_id,
             aeron_directory: directory,
-            catalog_sync: SyncLevel::Data,
-            segment_sync: SyncLevel::Data,
+            catalog_sync: sync,
+            segment_sync: sync,
             checksum,
             ..StorageConfig::default()
         },
@@ -54,7 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         control_channel: control,
         control_stream_id: std::env::var("AEROLITH_CONTROL_STREAM")
             .map_or(Ok(10), |value| value.parse())?,
-        segment_length: 65_536,
+        segment_length: std::env::var("AEROLITH_SEGMENT_LENGTH")
+            .map_or(Ok(65_536), |value| value.parse())?,
         ..RecordingConfig::default()
     };
     let mut server = match args.next().as_deref() {
