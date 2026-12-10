@@ -1,6 +1,6 @@
 # Benchmark methodology
 
-M9 starts with an isolated Rust storage workload. Matched Archive service and client baselines are pending. The initial reference is Linux x86_64 with production-like local storage and a second host for UDP workloads. Choose and disclose a filesystem and drive model before publishing. Record the actual archive and driver versions for every run.
+M9 includes an isolated Rust storage workload and matched Java/Rust IPC Archive throughput. Client overhead and open-loop latency baselines remain open. The initial reference is Linux x86_64 with production-like local storage and a second host for UDP workloads. Choose and disclose a filesystem and drive model before publishing. Record the actual archive and driver versions for every run.
 
 | Comparison | Reference | Free variable and measurement |
 | --- | --- | --- |
@@ -82,23 +82,71 @@ Scheduling, batching, and file sync frequency are properties of each
 implementation. Matching sync levels does not establish equal durability
 latency or identical syscall counts.
 
-Each arm warms up with 512 messages per payload size and measures 1,024
-messages. Trial order alternates between Java-first and Rust-first. The
+Each confirmation arm warms up with 2,048 messages per payload size and
+measures 8,192 messages. Trial order alternates between Java-first and Rust-first. The
 recording timer starts before the first offer and ends when the type-100
 recording counter reaches the last publication position. Replay timing
 starts once the replay subscription connects and ends when the client
-receives all assembled messages. The fixture checks sequence, payload
+receives all assembled messages. A replay image can hold data when the timer
+starts, which can bias the shortest trials. The fixture checks sequence, payload
 length, a payload sentinel and final position, including for fragmented
 messages. It records publisher backpressure returns. Setup, stop, purge and
 JVM initialization are outside the timed phases.
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/benchmark_archive.py \\
-  --jdk /path/to/jdk-25 --jar /path/to/aeron-all-1.54.3.jar \\
-  --native /path/to/release/aerolith-native-recording --scratch /path/to/filesystem
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/benchmark_archive.py \
+  --jdk /path/to/jdk-25 --jar /path/to/aeron-all-1.54.3.jar \
+  --native /path/to/release/aerolith-native-recording --scratch /path/to/filesystem \
+  --repetitions 5 --messages 8192
 ```
 
-These short trials establish a first throughput baseline. They leave
-open-loop and tail latency, allocations, CPU utilization, multi-stream
-workloads, and same-server comparisons with the C and rusteron clients
-for later measurements.
+The first run used three trials, 512 warm-up messages and 1,024 timed
+messages. The confirmation used five trials. Open-loop and tail latency,
+allocations, CPU utilization, multi-stream workloads and same-server
+comparisons with the C and rusteron clients remain open.
+
+### Linux x86_64 results
+
+The five-trial confirmation ran on a GitHub-hosted Ubuntu 24.04 x86_64 VM
+with four AMD EPYC 9V74 vCPUs, Temurin 25.0.5.1, Rust 1.92.0 and ext4.
+The Rust release build and pinned Aeron 1.54.3 executed on x86_64 without
+instruction-set emulation. CPU placement and storage hardware were managed
+by the host. The filesystem mounted with `nobarrier` and `data=writeback`,
+so these sync results cannot establish power-loss durability. [Confirmation run](https://github.com/hanar3/aerolith/actions/runs/48670095389) · [Environment](benchmarks/m9-ipc/confirmation-environment.txt)
+
+The table reports median payload MiB/s across five trials per cell. It
+excludes Aeron framing and padding from the numerator. The published
+confirmation has 120 rows. A prior confirmation attempt stopped because
+the fixture read the Java catalog before the final stop became visible.
+The rerun waits for the stop and still rejects a mismatched position.
+[Confirmation CSV](benchmarks/m9-ipc/confirmation.csv)
+
+| Sync level | Payload (B) | Java record | Rust record | Java replay | Rust replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 32 | 79.7 | 87.4 | 73.9 | 72.7 |
+| 0 | 64 | 154.4 | 419.5 | 1,677.5 | 57.9 |
+| 0 | 256 | 399.4 | 552.3 | 571.9 | 126.7 |
+| 0 | 1,024 | 937.1 | 1,167.4 | 1,108.0 | 340.3 |
+| 0 | 4,096 | 776.3 | 1,406.2 | 1,318.8 | 409.7 |
+| 0 | 65,536 | 1,953.2 | 2,167.6 | 3,199.4 | 511.0 |
+| 1 | 32 | 41.6 | 67.2 | 108.2 | 31.5 |
+| 1 | 64 | 146.6 | 96.4 | 1,691.0 | 65.7 |
+| 1 | 256 | 218.5 | 162.0 | 428.6 | 122.4 |
+| 1 | 1,024 | 207.6 | 233.6 | 1,353.9 | 343.5 |
+| 1 | 4,096 | 201.2 | 203.7 | 1,366.5 | 427.1 |
+| 1 | 65,536 | 181.4 | 182.3 | 3,239.2 | 517.3 |
+
+At 64 KiB with sync level 0, Rust recorded 2,168 MiB/s versus Java's
+1,953 MiB/s. At level 1 the recording medians were 182 and 181 MiB/s.
+Replay at 64 KiB stayed around 511–517 MiB/s for Rust across the two
+levels, versus 3,199–3,239 MiB/s for Java. This is an end-to-end IPC result
+for the workload above. Profiling is needed to attribute the difference to
+file reads, archive processing, driver transfer or fragment assembly.
+
+The 72-row short run used a separate hosted Intel Xeon VM. Short-run
+recording durations varied by up to 4× within an arm. Results from the two
+hosts and run lengths are reported separately. [Short run](https://github.com/hanar3/aerolith/actions/runs/48669124548) · [Short CSV](benchmarks/m9-ipc/short.csv) · [Short environment](benchmarks/m9-ipc/short-environment.txt)
+
+```sh
+python3 tools/reference/summarize_archive.py docs/benchmarks/m9-ipc/confirmation.csv
+```
