@@ -33,6 +33,8 @@ def main():
     for argument in ["jdk", "jar", "aeronmd", "recorder", "reader"]:
         parser.add_argument(f"--{argument}", type=Path, required=True)
     parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--control", action="store_true")
+    parser.add_argument("--c-client", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aerolith-recording-") as directory:
         root = Path(directory)
@@ -41,6 +43,8 @@ def main():
         sources = [Path(__file__).with_name("RecordingInterop.java")]
         if args.replay:
             sources.append(Path(__file__).with_name("ReplayInterop.java"))
+        if args.control:
+            sources.extend(Path(__file__).with_name(name) for name in ("ControlInterop.java", "ControlSecurityInterop.java", "StorageHandoff.java"))
         subprocess.run([args.jdk / "bin/javac", "-cp", args.jar, "-d", root, *sources],
                        check=True, timeout=25)
         for name in ["Java", "C"]:
@@ -64,12 +68,30 @@ def main():
                         ports = [str(sock.getsockname()[1]) for sock in (first, second)]
                     subprocess.run(java + ["-cp", classpath, "RecordingInterop", driver_dir, *ports],
                                    check=True, timeout=30)
+                    if args.control:
+                        subprocess.run(java + ["-cp", classpath, "ControlInterop", driver_dir],
+                                       check=True, timeout=30)
+                        subprocess.run([args.recorder, "--client-check", driver_dir], check=True, timeout=20)
+                    if args.c_client:
+                        subprocess.run([args.c_client, driver_dir], check=True, timeout=20)
                     if args.replay:
                         subprocess.run(java + ["-cp", classpath, "ReplayInterop", driver_dir, ports[0]],
                                        check=True, timeout=45)
                     server.communicate(input="\n", timeout=10)
                     if server.returncode != 0:
                         raise RuntimeError("Rust recording service did not shut down cleanly")
+                if args.control:
+                    with process([args.recorder, driver_dir, root / f"{name}-restricted-archive",
+                                  "aeron:ipc", "--interop-security"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as restricted:
+                        ready, _, _ = select.select([restricted.stdout], [], [], 10)
+                        if not ready or restricted.stdout.readline().strip() != "READY":
+                            raise RuntimeError("Rust security fixture failed to start")
+                        subprocess.run(java + ["-cp", classpath, "ControlSecurityInterop", driver_dir],
+                                       check=True, timeout=20)
+                        restricted.communicate(input="\n", timeout=10)
+                        if restricted.returncode != 0:
+                            raise RuntimeError("Rust security fixture failed to stop")
             for recording in range(4):
                 subprocess.run([args.reader, "read", archive_dir, str(recording), "java"],
                                check=True, timeout=10)
@@ -85,6 +107,25 @@ def main():
             if args.replay:
                 print(f"{name} driver: finite, bounded and live replay, cancellation and slow-consumer resume passed.",
                       flush=True)
+
+            if args.control:
+                print(f"{name} driver: Java listing and response-mode replay, Rust client round trip passed.",
+                      flush=True)
+            if args.c_client:
+                print(f"{name} driver: C Archive client descriptor and position passed.", flush=True)
+        if args.control:
+            command = java + ["-cp", classpath, "StorageHandoff", "record-and-hold",
+                              root / "java-reference-archive", root / "java-reference-driver", "0", "1048576"]
+            with process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as reference:
+                ready, _, _ = select.select([reference.stdout], [], [], 15)
+                if not ready or reference.stdout.readline().strip() != "READY":
+                    raise RuntimeError("Java reference archive failed to start")
+                subprocess.run([args.recorder, "--client-check", root / "java-reference-driver", "--expect-challenge"],
+                               check=True, timeout=20)
+                reference.communicate(input="\n", timeout=10)
+                if reference.returncode != 0:
+                    raise RuntimeError("Java reference archive failed to stop")
+            print("Java Archive: Rust client connect, list and finite replay passed.", flush=True)
 
 
 if __name__ == "__main__":

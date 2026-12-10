@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use aerolith_archive::recording::{
-    BlockPoll, ImageInfo, RecordingArchive, RecordingConfig, RecordingTransport, ReplayCounter,
-    ReplayPublicationSpec, ReplayTransport,
+    Authentication, BlockPoll, ControlSecurity, ImageInfo, RecordingArchive, RecordingConfig,
+    RecordingTransport, ReplayCounter, ReplayPublicationSpec, ReplayTransport,
 };
 use aerolith_archive::storage::{ArchiveStorage, RecordingId, StorageConfig};
 use aerolith_archive::transport::OfferOutcome;
@@ -27,6 +27,7 @@ struct State {
     reject_registration: bool,
     consumed: usize,
     next: i64,
+    removed_publications: usize,
     replays: BTreeMap<i64, i64>,
     replay_attempts: Vec<(i64, Vec<u8>)>,
     replay_outcomes: VecDeque<OfferOutcome>,
@@ -118,6 +119,7 @@ impl RecordingTransport for Transport {
     }
 
     fn remove_publication(&mut self, _: i64) -> io::Result<()> {
+        self.0.borrow_mut().removed_publications += 1;
         Ok(())
     }
 
@@ -203,6 +205,15 @@ struct Scenario {
 
 impl Scenario {
     fn new(label: &str) -> Self {
+        Self::create(label, |transport, storage, config| {
+            RecordingArchive::new(transport, storage, config).unwrap()
+        })
+    }
+
+    fn create(
+        label: &str,
+        build: impl FnOnce(Transport, ArchiveStorage, RecordingConfig) -> RecordingArchive<Transport>,
+    ) -> Self {
         let path =
             std::env::temp_dir().join(format!("aerolith-recording-{}-{label}", std::process::id()));
         fs::create_dir(&path).unwrap();
@@ -215,15 +226,14 @@ impl Scenario {
         )
         .unwrap();
         let state = Rc::new(RefCell::new(State::default()));
-        let archive = RecordingArchive::new(
+        let archive = build(
             Transport(Rc::clone(&state)),
             storage,
             RecordingConfig {
                 segment_length: 65_536,
                 ..RecordingConfig::default()
             },
-        )
-        .unwrap();
+        );
         Self {
             archive: Some(archive),
             state,
@@ -463,4 +473,230 @@ fn finite_length_rounds_to_a_frame_and_cancellation_is_idempotent() {
     let response = Message::decode(state.responses.last().unwrap()).unwrap();
     assert_eq!(response.fixed(1), Some(24));
     assert_eq!(response.fixed(3), Some(0));
+}
+
+struct ChallengePolicy;
+
+impl ControlSecurity for ChallengePolicy {
+    fn authenticate(&mut self, credentials: &[u8]) -> Authentication {
+        assert!(credentials.is_empty());
+        Authentication::Challenge {
+            payload: b"challenge".to_vec(),
+            state: vec![1, 2, 3],
+        }
+    }
+
+    fn respond(&mut self, state: &[u8], credentials: &[u8]) -> Authentication {
+        assert_eq!(state, [1, 2, 3]);
+        if credentials == b"valid" {
+            Authentication::Accept {
+                principal: b"reader".to_vec(),
+            }
+        } else {
+            Authentication::Reject
+        }
+    }
+
+    fn authorize(&mut self, principal: &[u8], schema: u16, template: u16) -> bool {
+        assert_eq!(principal, b"reader");
+        assert_eq!(schema, ARCHIVE_SCHEMA_ID);
+        matches!(template, 61 | 68)
+    }
+}
+
+#[test]
+fn challenge_gates_commands_and_denial_preserves_correlation() {
+    let mut scenario = Scenario::create("challenge", |transport, storage, config| {
+        RecordingArchive::with_security(transport, storage, config, ChallengePolicy).unwrap()
+    });
+    scenario.connect();
+    scenario.tick();
+    scenario.send(68, &[1, 21], &[]);
+    scenario.tick();
+    assert_eq!(scenario.state.borrow().responses.len(), 1);
+    scenario.send(60, &[1, 22], &[b"valid"]);
+    scenario.tick();
+    scenario.send(68, &[1, 23], &[]);
+    scenario.tick();
+    scenario.send(4, &[1, 24, 44, 0], &[b"aeron:ipc"]);
+    scenario.tick();
+
+    let state = scenario.state.borrow();
+    let responses: Vec<_> = state
+        .responses
+        .iter()
+        .map(|bytes| Message::decode(bytes).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0].header().template_id, 59);
+    assert_eq!(
+        responses[0].variable().next(),
+        Some(Some(b"challenge".as_slice()))
+    );
+    assert_eq!(
+        (responses[1].fixed(1), responses[1].fixed(3)),
+        (Some(22), Some(0))
+    );
+    assert_eq!(
+        (responses[2].fixed(1), responses[2].fixed(2)),
+        (Some(23), Some(1))
+    );
+    assert_eq!(
+        (
+            responses[3].fixed(1),
+            responses[3].fixed(2),
+            responses[3].fixed(3)
+        ),
+        (Some(24), Some(13), Some(1))
+    );
+    assert_eq!(state.subscriptions.len(), 1);
+}
+
+#[test]
+fn rejected_challenge_retries_the_reply_before_closing() {
+    let mut scenario = Scenario::create("rejected-challenge", |transport, storage, config| {
+        RecordingArchive::with_security(transport, storage, config, ChallengePolicy).unwrap()
+    });
+    scenario.connect();
+    scenario.tick();
+    scenario.state.borrow_mut().backpressure = true;
+    scenario.send(60, &[1, 99], &[b"invalid"]);
+    scenario.tick();
+    assert_eq!(scenario.state.borrow().removed_publications, 0);
+    scenario.state.borrow_mut().backpressure = false;
+    scenario.tick();
+    let state = scenario.state.borrow();
+    assert_eq!(state.removed_publications, 1);
+    let response = Message::decode(&state.responses[1]).unwrap();
+    assert_eq!(
+        (response.fixed(1), response.fixed(2), response.fixed(3)),
+        (Some(99), Some(10), Some(1))
+    );
+}
+
+#[test]
+fn listing_holds_its_slot_during_response_backpressure() {
+    let mut scenario = Scenario::new("listing");
+    scenario.connect();
+    scenario.tick();
+    scenario.send(4, &[1, 21, 44, 0], &[b"aeron:ipc"]);
+    scenario.tick();
+    scenario.tick();
+
+    scenario.state.borrow_mut().backpressure = true;
+    let previous = scenario.state.borrow().responses.len();
+    scenario.send(8, &[1, 22, 0, 2], &[]);
+    scenario.tick();
+    scenario.send(10, &[1, 23, 0], &[]);
+    scenario.tick();
+    assert_eq!(scenario.state.borrow().responses.len(), previous);
+
+    scenario.state.borrow_mut().backpressure = false;
+    scenario.tick();
+    scenario.tick();
+    scenario.tick();
+    let state = scenario.state.borrow();
+    let results: Vec<_> = state.responses[previous..]
+        .iter()
+        .map(|bytes| Message::decode(bytes).unwrap())
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].header().template_id, 22);
+    assert_eq!(results[0].fixed(1), Some(22));
+    assert_eq!(
+        (
+            results[1].fixed(1),
+            results[1].fixed(2),
+            results[1].fixed(3)
+        ),
+        (Some(23), Some(1), Some(1))
+    );
+    assert_eq!(
+        (results[2].fixed(1), results[2].fixed(3)),
+        (Some(22), Some(2))
+    );
+}
+
+#[test]
+fn stalled_response_expires_and_releases_the_only_control_slot() {
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_millis(2);
+    let mut scenario = Scenario::create("control-timeout", |transport, storage, mut config| {
+        config.max_control_sessions = 1;
+        config.response_timeout = timeout;
+        RecordingArchive::new(transport, storage, config).unwrap()
+    });
+    scenario.state.borrow_mut().backpressure = true;
+    scenario.connect();
+    scenario.tick();
+    assert!(scenario.state.borrow().responses.is_empty());
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+    scenario.tick();
+    assert_eq!(scenario.state.borrow().removed_publications, 1);
+
+    scenario.state.borrow_mut().backpressure = false;
+    scenario.connect();
+    scenario.tick();
+    let state = scenario.state.borrow();
+    assert_eq!(state.responses.len(), 1);
+    assert_eq!(
+        Message::decode(&state.responses[0]).unwrap().fixed(0),
+        Some(2)
+    );
+}
+
+#[test]
+fn identity_stop_retires_admission_and_preserves_the_stopped_descriptor() {
+    let mut scenario = Scenario::new("identity-stop");
+    scenario.connect();
+    scenario.tick();
+    scenario.send(4, &[1, 21, 44, 0], &[b"aeron:ipc"]);
+    scenario.tick();
+    scenario.tick();
+    scenario.state.borrow_mut().blocks.push_back(frame());
+    scenario.tick();
+
+    scenario.send(65, &[1, 22, 0], &[]);
+    scenario.tick();
+    scenario.send(65, &[1, 23, 0], &[]);
+    scenario.tick();
+    scenario.tick();
+    scenario.send(16, &[1, 24, 0, 33, 44], &[b"ipc"]);
+    scenario.tick();
+
+    assert!(!scenario.state.borrow().subscriptions.contains_key(&2));
+    let state = scenario.state.borrow();
+    let results: Vec<_> = state
+        .responses
+        .iter()
+        .map(|bytes| Message::decode(bytes).unwrap())
+        .collect();
+    let relevant = |correlation| {
+        results
+            .iter()
+            .find(|message| {
+                message.header().template_id == 1 && message.fixed(1) == Some(correlation)
+            })
+            .unwrap()
+            .fixed(2)
+    };
+    assert_eq!(relevant(22), Some(1));
+    assert_eq!(relevant(23), Some(0));
+    assert_eq!(relevant(24), Some(0));
+    assert_eq!(
+        scenario
+            .archive
+            .as_ref()
+            .unwrap()
+            .recording(RecordingId(0))
+            .unwrap()
+            .unwrap()
+            .stop_position,
+        Some(64)
+    );
 }

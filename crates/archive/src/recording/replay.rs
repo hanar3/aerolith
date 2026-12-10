@@ -148,7 +148,6 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let Some(channel) = request
             .channel
             .filter(|channel| matches!(channel.split('?').next(), Some("aeron:ipc" | "aeron:udp")))
-            .filter(|channel| !channel.contains("control-mode=response"))
         else {
             self.reply(session, correlation, 0, 1, "invalid replay channel");
             return Ok(());

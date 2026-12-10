@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod adapter;
+mod client_check;
+mod security_check;
 
 use std::io::{self, Read};
 use std::sync::mpsc;
@@ -14,6 +16,13 @@ use aerolith_archive::storage::{ArchiveStorage, StorageConfig, SyncLevel};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let directory = args.next().ok_or("missing driver directory")?;
+    if directory == "--client-check" {
+        let driver = args.next().ok_or("missing driver directory")?;
+        return client_check::run(
+            &driver,
+            args.next().as_deref() == Some("--expect-challenge"),
+        );
+    }
     let archive = args.next().ok_or("missing archive directory")?;
     let control = args
         .next()
@@ -30,15 +39,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..StorageConfig::default()
         },
     )?;
-    let mut server = RecordingArchive::new(
-        adapter,
-        storage,
-        RecordingConfig {
-            control_channel: control,
-            segment_length: 65_536,
-            ..RecordingConfig::default()
-        },
-    )?;
+    let config = RecordingConfig {
+        control_channel: control,
+        segment_length: 65_536,
+        ..RecordingConfig::default()
+    };
+    let mut server = match args.next().as_deref() {
+        Some("--interop-security") => RecordingArchive::with_security(
+            adapter,
+            storage,
+            config,
+            security_check::ChallengeFixture,
+        )?,
+        None => RecordingArchive::new(adapter, storage, config)?,
+        Some(_) => return Err("unknown server option".into()),
+    };
     let (shutdown, requested) = mpsc::channel();
     thread::spawn(move || {
         let result = io::stdin().read(&mut [0; 1]);

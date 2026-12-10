@@ -47,6 +47,16 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ReplaySessionTest.shouldNotWritePaddingIfOfferBlockFails` | `replay_retries_the_same_frame_and_never_reads_a_reused_counter_as_a_limit`, `ReplayInterop.active`, and `ReplayInterop.slowConsumer` | Partial. Rust forces a failed data offer and observes a byte-identical retry. The real fixtures cover term padding, position and fragment flags, and pause and resume under IPC flow control with exact sequence and positions. |
 | `AeronCArchiveTest.shouldRecordThenBoundedReplay` | `ReplayInterop.stopped` and the deterministic counter test above | Partial. The Java fixture raises a real replay counter between frames. Rust injects a partial frame bound and counter reuse. The reference C Archive client scenario remains pending. |
 
+## M5 control evidence
+
+| Upstream behavior | Rust or interoperability test | Status and differences |
+| --- | --- | --- |
+| `ArchiveAuthenticationTest.shouldBeAbleToRecordWithAuthenticateOnChallengeResponse` and challenge rejection scenarios | `ControlSecurityInterop`, `challenge_gates_commands_and_denial_preserves_correlation`, `rejected_challenge_retries_the_reply_before_closing` | Partial. An unmodified Java client completes a challenge on both drivers. Tests verify rejection and deny the recording mutation while allowing Archive ID lookup. The Rust client also completes a challenge against the Java service. |
+| `ArchiveListRecordingsTest` and subscription listing tests | `ControlInterop`, `control_client.c`, `listing_holds_its_slot_during_response_backpressure` | Ranges, exact-ID and URI filters, terminal codes and subscription counts pass. C verifies a single descriptor and exact stop position. |
+| `ArchiveResponseClientTest.shouldReplayUsingIpcReplayChannel` | `ControlInterop` | Partial parameter coverage. Java opens IPC response-mode control and obtains a token for IPC response-mode replay, preserving position and payload. |
+| `ControlSessionTest` response deadline and slot cleanup | `stalled_response_expires_and_releases_the_only_control_slot` | Deterministic transport forces response backpressure and verifies that a subsequent connection acquires the sole slot. |
+| `AsyncAeronArchiveTest` connect and command flow | `client_check.rs` | Partial. The Rust client uses polling with both services and verifies correlation, busy handling, descriptor and subscription listings, close, and finite replay. |
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.

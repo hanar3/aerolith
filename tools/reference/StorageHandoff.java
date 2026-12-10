@@ -7,6 +7,10 @@ import io.aeron.archive.codecs.SourceLocation;
 import io.aeron.archive.status.RecordingPos;
 import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
+import io.aeron.security.Authenticator;
+import io.aeron.security.CredentialsSupplier;
+import io.aeron.security.DefaultAuthenticatorSupplier;
+import io.aeron.security.SessionProxy;
 import java.io.File;
 import java.util.Arrays;
 import java.util.function.BooleanSupplier;
@@ -17,10 +21,13 @@ class StorageHandoff {
     private static final String CHANNEL = new ChannelUriStringBuilder()
         .media("ipc").termLength(65536).mtu(1024).build();
     private static final byte[] JAVA = {'j', 'a', 'v', 'a'};
+    private static final byte[] CHALLENGE = {'m', '5', '-', 'c', 'h', 'a', 'l', 'l', 'e', 'n', 'g', 'e'};
+    private static final byte[] ANSWER = {'m', '5', '-', 'a', 'n', 's', 'w', 'e', 'r'};
     private static final byte[] RUST = {'r', 'u', 's', 't'};
 
     public static void main(String[] args) throws Exception {
         String action = args[0];
+        boolean useChallenge = action.equals("record-and-hold");
         File directory = new File(args[1]);
         long id = Long.parseLong(args[3]);
         int errorBufferLength = Integer.parseInt(args[4]);
@@ -37,6 +44,7 @@ class StorageHandoff {
                  .replicationChannel("aeron:udp?endpoint=127.0.0.1:0")
                  .threadingMode(ArchiveThreadingMode.SHARED)
                  .segmentFileLength(65536)
+                 .authenticatorSupplier(useChallenge ? ReferenceAuthenticator::new : DefaultAuthenticatorSupplier.INSTANCE)
                  .errorBufferLength(errorBufferLength));
              var aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
              var client = AeronArchive.connect(new AeronArchive.Context()
@@ -44,15 +52,45 @@ class StorageHandoff {
                  .controlRequestChannel("aeron:ipc")
                  .controlRequestStreamId(10)
                  .controlResponseChannel("aeron:ipc")
+                 .credentialsSupplier(new CredentialsSupplier() {
+                     public byte[] encodedCredentials() { return new byte[0]; }
+                     public byte[] onChallenge(byte[] bytes) {
+                         ensure(Arrays.equals(bytes, CHALLENGE), "unexpected challenge");
+                         return ANSWER;
+                     }
+                 })
                  .messageTimeoutNs(5_000_000_000L))) {
             switch (action) {
                 case "record" -> record(aeron, client, id);
                 case "replay" -> replay(client, id);
+                case "record-and-hold" -> {
+                    record(aeron, client, id);
+                    System.out.println("READY");
+                    System.in.read();
+                }
                 case "hold" -> {
                     System.out.println("READY");
                     System.in.read();
                 }
                 default -> throw new IllegalArgumentException("unknown action");
+            }
+        }
+    }
+
+    private static class ReferenceAuthenticator implements Authenticator {
+        private final java.util.Map<Long, Boolean> accepted = new java.util.HashMap<>();
+        public void onConnectRequest(long session, byte[] bytes, long now) {}
+        public void onConnectedSession(SessionProxy proxy, long now) { proxy.challenge(CHALLENGE); }
+        public void onChallengeResponse(long session, byte[] response, long now) {
+            accepted.put(session, Arrays.equals(response, ANSWER));
+        }
+        public void onChallengedSession(SessionProxy proxy, long now) {
+            Boolean accept = accepted.get(proxy.sessionId());
+            if (Boolean.TRUE.equals(accept) && proxy.authenticate(new byte[0])) {
+                accepted.remove(proxy.sessionId());
+            } else if (Boolean.FALSE.equals(accept)) {
+                proxy.reject();
+                accepted.remove(proxy.sessionId());
             }
         }
     }

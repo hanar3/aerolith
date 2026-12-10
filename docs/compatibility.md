@@ -222,3 +222,43 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/recording_interop.py --replay 
 ```
 
 M4 uses checksum-free storage and publishes one frame per replay per duty cycle. Replay tokens and response-mode channels remain M5. Extension handoff, checksums, replay merge, replication, sustained slow-consumer and recycled-counter stress, Linux, and multi-host operation remain open. Throughput and tail latency are unmeasured. [Pinned ReplaySession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplaySession.java) · [Pinned CreateReplayPublicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/CreateReplayPublicationSession.java)
+
+## M5 control verification
+
+The control service and caller-driven Rust client use the same pinned SBE
+schema. Verified on ARM64 macOS with Aeron 1.54.3 and JDK 25.
+
+| Direction | Observed result |
+| --- | --- |
+| Java client → Rust service with Java and C Media Drivers | IPC response-mode control and replay, exact descriptor and subscription listing, URI filtering and short-list termination. The security fixture accepts a challenge, rejects bad credentials and returns `UNAUTHORISED_ACTION` for denied recording. |
+| C client → Rust service with Java and C Media Drivers | IPC connect and close, recording descriptor and exact stop-position query. The fixture links the pinned C Archive client as a separate test process. |
+| Rust client → Java Archive and Rust service | IPC connect, correlated descriptor and subscription listings, recording subscription start/stop, finite replay and explicit session close. Java Archive challenges the Rust client before accepting the session. |
+| Deterministic Rust service | A stalled response releases the only control slot after timeout. A listing keeps its slot through backpressure. Identity stop, last matching recording, and authentication error ordering pass. |
+
+Java's descriptor response can include alignment bytes from the stored catalog
+body. The Rust client accepts that padding within the supported catalog alignment
+range for recording descriptors. Other current-version message types retain
+strict framing. The client allows one command at a time, streams listing events
+and delivers recording signals independently of command correlation. A timeout
+after an offer leaves a mutation's outcome uncertain.
+
+Build the standalone adapter as in M3, then run the following fixture. To include
+the C client, build the upstream Aeron C Archive API for the pinned commit and
+compile `tools/reference/control_client.c` against its C client and Archive C
+client headers and libraries. Pass the executable through `--c-client`.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/recording_interop.py --control --replay \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --aeronmd /path/to/aeronmd --recorder tools/native-recording/target/debug/aerolith-native-recording \
+  --reader target/debug/examples/storage_handoff --c-client /path/to/control-client
+```
+
+The adapter is experimental. M5 uses one configured request channel, an 8 KiB
+control message limit and a 480-byte native adapter URI limit. It qualifies IPC
+response-mode replay with the Java client and fixed replay channels with the Rust
+client. Dynamic UDP response endpoints, simultaneous local and remote request
+subscriptions, control-session counters, longer and older-peer qualification,
+and Rust-client response-mode replay remain open. Channel updates require a catalog
+rewrite and are tracked with M6. See the [feature matrix](feature-parity.md) and
+[test mappings](test-parity.md).

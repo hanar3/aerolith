@@ -4,6 +4,8 @@ The production crates forbid unsafe Rust and the first-party unsafe inventory is
 
 M4 adds raw replay through the same experimental dependency with no new unsafe blocks. The exclusive publication owner validates term identity, offset and frame bounds before writing. It copies the frame and replaces publication identity before releasing the first frame length to the driver. Padding publishes its header and advances its logical extent. The core changes its replay position only after a successful offer. Stop and completion release the cursor and publication. The driver integration covers term rotation and fragment visibility. Shared-memory lifetime and aliasing review remains part of production qualification.
 
+M5 bounds control messages and the per-session response and token counts. It binds replay tokens to a recording and authenticated control session and checks expiry before using a different request image. The experimental adapter checks channel size before passing a URI to the candidate's 512-byte driver command buffer. Applications supply authentication and authorization policy through owner-thread callbacks. Choose a policy appropriate to the trust boundary. The default admits peers with access to the configured control channel.
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |

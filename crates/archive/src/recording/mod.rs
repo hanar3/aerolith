@@ -1,9 +1,12 @@
 //! Caller-driven recording and the minimal Aeron Archive control protocol.
 
-mod control;
+pub(crate) mod control;
+mod listing;
 mod replay;
+mod security;
 
 pub use replay::{ReplayCounter, ReplayPublicationSpec, ReplayTransport};
+pub use security::{Authentication, ControlSecurity};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -144,6 +147,10 @@ struct Session {
     image: i64,
     publication: i64,
     queue: VecDeque<Vec<u8>>,
+    listing: Option<listing::Listing>,
+    auth: security::SessionAuth,
+    activity: Instant,
+    replay_tokens: BTreeMap<i64, (RecordingId, Instant)>,
     blocked_since: Option<Instant>,
     close: bool,
 }
@@ -157,6 +164,7 @@ struct Subscription {
     key: String,
     auto_stop: bool,
     announced: bool,
+    retiring: bool,
 }
 
 struct Recording {
@@ -178,6 +186,7 @@ pub struct RecordingArchive<T> {
     transport: T,
     storage: ArchiveStorage,
     config: RecordingConfig,
+    security: Box<dyn ControlSecurity>,
     control: i64,
     next_session: i64,
     next_replay: u32,
@@ -196,9 +205,19 @@ pub struct RecordingArchive<T> {
 
 impl<T: RecordingTransport> RecordingArchive<T> {
     pub fn new(
+        transport: T,
+        storage: ArchiveStorage,
+        config: RecordingConfig,
+    ) -> Result<Self, RecordingError> {
+        Self::with_security(transport, storage, config, security::AllowAll)
+    }
+
+    /// Construct an Archive with an application-provided control security policy.
+    pub fn with_security(
         mut transport: T,
         storage: ArchiveStorage,
         config: RecordingConfig,
+        security: impl ControlSecurity + 'static,
     ) -> Result<Self, RecordingError> {
         if storage.archive_id() < 0
             || config.max_recordings == 0
@@ -218,6 +237,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             transport,
             storage,
             config,
+            security: Box::new(security),
             control,
             next_session: 1,
             next_replay: 1,
@@ -242,8 +262,9 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let requests = self.poll_requests()?;
         let recordings = self.poll_recordings()?;
         let replays = self.poll_replays()?;
+        let listings = self.poll_listings()?;
         let responses = self.flush_responses()?;
-        Ok(driver + requests + recordings + replays + responses)
+        Ok(driver + requests + recordings + replays + listings + responses)
     }
 
     pub fn shutdown(mut self) -> Result<(), RecordingError> {
@@ -274,6 +295,9 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 .subscriptions
                 .get_mut(&id)
                 .expect("registered subscription");
+            if spec.retiring {
+                continue;
+            }
             let ready =
                 match self
                     .transport
@@ -372,6 +396,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             } else if let Some(completion) = self.finish(key)? {
                 self.ignored_images.insert(key);
                 self.signal(&completion, 1);
+                self.close_retired_subscription(key.0)?;
             }
             work += 1;
         }
@@ -443,6 +468,25 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             recording: id,
             position,
         }))
+    }
+
+    fn close_retired_subscription(&mut self, id: i64) -> Result<(), RecordingError> {
+        if self
+            .subscriptions
+            .get(&id)
+            .is_some_and(|entry| entry.retiring)
+            && self
+                .recordings
+                .range((id, i64::MIN)..=(id, i64::MAX))
+                .next()
+                .is_none()
+        {
+            self.transport.remove_subscription(id)?;
+            self.subscriptions.remove(&id);
+            self.ignored_images
+                .retain(|&(subscription, _)| subscription != id);
+        }
+        Ok(())
     }
 
     fn stop_subscription(&mut self, id: i64) -> Result<Vec<Completion>, RecordingError> {

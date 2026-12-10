@@ -127,7 +127,7 @@ impl RecordingTransport for NativeTransport {
     fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {
         let id = self
             .client
-            .add_subscription(CString::new(channel)?, stream_id)
+            .add_subscription(driver_uri(channel)?, stream_id)
             .map_err(driver)?;
         self.subscriptions.insert(id, None);
         Ok(id)
@@ -269,28 +269,50 @@ impl RecordingTransport for NativeTransport {
     }
 
     fn publication(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {
+        if channel.split_once('?').is_some_and(|(_, query)| {
+            query
+                .split('|')
+                .any(|part| part.starts_with("response-correlation-id="))
+        }) {
+            let id = self
+                .client
+                .add_exclusive_publication(driver_uri(channel)?, stream_id)
+                .map_err(driver)?;
+            self.replays.insert(id, None);
+            return Ok(id);
+        }
         let id = self
             .client
-            .add_publication(CString::new(channel)?, stream_id)
+            .add_publication(driver_uri(channel)?, stream_id)
             .map_err(driver)?;
         self.publications.insert(id, None);
         Ok(id)
     }
 
     fn offer(&mut self, publication: i64, message: &[u8]) -> io::Result<OfferOutcome> {
+        let mut scratch = [0; 8192];
+        let bytes = scratch
+            .get_mut(..message.len())
+            .ok_or_else(|| io::Error::other("control message too long"))?;
+        bytes.copy_from_slice(message);
+        // The adapter owns the scratch bytes until the synchronous offer returns.
+        let buffer = AtomicBuffer::wrap_slice(bytes);
+        if self.replays.contains_key(&publication) {
+            let Some(handle) = self.replay_handle(publication)? else {
+                return Ok(OfferOutcome::NotConnected);
+            };
+            return outcome(lock(&handle)?.offer(buffer));
+        }
         let Some(handle) = self.publication_handle(publication)? else {
             return Ok(OfferOutcome::NotConnected);
         };
-        let mut scratch = [0; 512];
-        let bytes = scratch
-            .get_mut(..message.len())
-            .ok_or_else(|| io::Error::other("control response too long"))?;
-        bytes.copy_from_slice(message);
-        // The adapter owns the scratch bytes until the synchronous offer returns.
-        outcome(lock(&handle)?.offer(AtomicBuffer::wrap_slice(bytes)))
+        outcome(lock(&handle)?.offer(buffer))
     }
 
     fn remove_publication(&mut self, publication: i64) -> io::Result<()> {
+        if self.replays.contains_key(&publication) {
+            return self.remove_replay(publication);
+        }
         if self.publications.contains_key(&publication) {
             let _handle = self.publication_handle(publication)?;
             if let Some(None) = self.publications.remove(&publication) {
@@ -350,7 +372,7 @@ impl ReplayTransport for NativeTransport {
         let channel = replay_channel(spec)?;
         let id = self
             .client
-            .add_exclusive_publication(CString::new(channel)?, spec.stream_id)
+            .add_exclusive_publication(driver_uri(&channel)?, spec.stream_id)
             .map_err(driver)?;
         self.replays.insert(id, None);
         Ok(id)
@@ -487,6 +509,18 @@ fn lock<T>(mutex: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
         .map_err(|_| io::Error::other("Aeron handle lock is poisoned"))
 }
 
+fn driver_uri(channel: &str) -> io::Result<CString> {
+    // The pinned driver proxy has a 512-byte command buffer and the
+    // subscription command has the largest fixed prefix at 32 bytes.
+    if channel.len() > 480 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "channel exceeds native driver command capacity",
+        ));
+    }
+    Ok(CString::new(channel)?)
+}
+
 fn driver(error: AeronError) -> io::Error {
     let kind = match error {
         AeronError::IllegalArgument(_)
@@ -499,4 +533,64 @@ fn driver(error: AeronError) -> io::Error {
 
 fn unknown() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "unknown Aeron registration")
+}
+
+impl aerolith_archive::client::ClientTransport for NativeTransport {
+    fn drive(&mut self) -> io::Result<()> {
+        RecordingTransport::drive(self).map(|_| ())
+    }
+
+    fn next_correlation(&mut self) -> io::Result<i64> {
+        self.client.next_correlation_id().map_err(driver)
+    }
+
+    fn subscribe(&mut self, channel: &str, stream: i32) -> io::Result<i64> {
+        RecordingTransport::subscribe(self, channel, stream)
+    }
+
+    fn publish(&mut self, channel: &str, stream: i32) -> io::Result<i64> {
+        RecordingTransport::publication(self, channel, stream)
+    }
+
+    fn offer(&mut self, publication: i64, message: &[u8]) -> io::Result<OfferOutcome> {
+        RecordingTransport::offer(self, publication, message)
+    }
+
+    fn receive(&mut self, subscription: i64, output: &mut [u8]) -> io::Result<Option<usize>> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(None);
+        };
+        let mut images = [0; 20];
+        let count = {
+            let handle = lock(&handle)?;
+            self.fragments
+                .retain(|&(id, image), _| id != subscription || handle.has_image(image));
+            let count = images.len().min(handle.images().len());
+            for (id, image) in images.iter_mut().zip(handle.images()) {
+                *id = image.correlation_id();
+            }
+            count
+        };
+        for &image in &images[..count] {
+            if let Some(size) = self.poll_control(subscription, image, output)? {
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
+    }
+
+    fn response_connected(&mut self, subscription: i64) -> io::Result<bool> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(false);
+        };
+        Ok(lock(&handle)?.is_connected())
+    }
+
+    fn close_publication(&mut self, publication: i64) -> io::Result<()> {
+        RecordingTransport::remove_publication(self, publication)
+    }
+
+    fn close_subscription(&mut self, subscription: i64) -> io::Result<()> {
+        RecordingTransport::remove_subscription(self, subscription)
+    }
 }

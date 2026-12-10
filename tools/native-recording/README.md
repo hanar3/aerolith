@@ -1,6 +1,6 @@
-# Native recording adapter
+# Native Archive adapter
 
-This standalone tool builds the replaceable M3 recording adapter for the
+This standalone tool builds the replaceable recording, replay and control adapter for the
 pinned Aeron 1.54.3 driver. It depends on `aeron-rs` 0.1.8 through a small
 patch applied to the verified crates.io source archive. The workspace
 library and its tests remain independent of the driver adapter.
@@ -16,5 +16,6 @@ Run the build with Python 3.12 or later and Rust 1.92 or later.
 python3 tools/native-recording/build.py /path/to/aeron-rs-0.1.8.crate
 ```
 
-See [M3 recording verification](../../docs/compatibility.md#m3-recording-verification)
-for the runnable harness, observed behavior and limits.
+See [M5 control verification](../../docs/compatibility.md#m5-control-verification)
+for the runnable harness, observed behavior and limits. The internal
+`--interop-security` option is a fixture with fixed test credentials.

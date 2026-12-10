@@ -1,6 +1,6 @@
 # Implementation roadmap
 
-The maintainer approved the M0 direction with a replaceable transport from the first implementation. M1 codecs, M2 storage, M3 recording and M4 replay are verified for their documented scopes. Production transport qualification remains open.
+The maintainer approved the M0 direction with a replaceable transport from the first implementation. M1 codecs, M2 storage, M3 recording, M4 replay and M5 control are verified for their documented scopes. Production transport qualification remains open.
 
 | Milestone | Scope and dependencies | Exit evidence |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ The maintainer approved the M0 direction with a replaceable transport from the f
 | M2 | Implemented catalog, segment I/O, stopped readers and mark ownership for modern checksum-free directories. | Java↔Rust handoff, replay, active-owner checks, process-kill recovery, and injected rollover and catalog boundary cases pass on ARM64 macOS. See [M2 storage verification](compatibility.md#m2-storage-verification). |
 | M3 | Caller-driven recording service with replaceable transport, a recording control subset, image block polling and type-100 recording counters. | Pinned Java client passes IPC, UDP and spy recording, multiple images, rollover and auto-stop against both pinned drivers with the experimental native adapter. Deterministic tests verify backpressure and a rejected block. See [M3 verification](compatibility.md#m3-recording-verification). |
 | M4 | Finite, snapshot, counter-bounded and active replay, cancellation and backpressure. | Unmodified Java Archive client passes with both pinned drivers on ARM64 macOS, including flow-control pause and resume. Positions, padding and fragments pass. Counter reuse passes under deterministic injection. Wider qualification remains open. See [M4 replay verification](compatibility.md#m4-replay-verification). |
-| M5 | Full control lifecycle and Rust client, including authentication, authorization, listing, errors, response channels and asynchronous polling. Build on minimal control from M3/M4. | Java and C clients ↔ applicable Rust interfaces with golden/differential results, capacity and timeout behavior. |
+| M5 | Control lifecycle, challenge authentication and authorization, descriptor and subscription queries, IPC response-mode replay, and a caller-driven Rust client. | Java and C clients interoperate with Rust on both pinned drivers. The Rust client connects, lists and replays against Java Archive. Broader control and platform parity remain open. See [M5 control verification](compatibility.md#m5-control-verification). |
 | M6 | Storage management, history edits, offline tooling, repair and supported version migration. Depends on M2–M5. | Mutual directory handoffs after each supported operation, failure/restart idempotence, no access to invalid ranges. |
 | M7 | Bounded/live replication, replay merge and persistent subscription. Depends on M4–M6. | Bidirectional Java/Rust replication with failure and signal parity, client merge scenarios, mixed-version limits documented. |
 | M8 | Expand upstream test parity, validate platform and version matrix, stress and safety tools. | Publish capability-specific pass/fail evidence. Run unmodified Java/C scenarios where possible and explain each excluded or adapted test. |

@@ -8,3 +8,6 @@ pub mod storage;
 
 #[cfg(unix)]
 pub mod recording;
+
+#[cfg(unix)]
+pub mod client;

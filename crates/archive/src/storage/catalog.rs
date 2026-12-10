@@ -312,6 +312,21 @@ impl Catalog {
             .map(|(_, &entry)| self.read(entry))
     }
 
+    pub(super) fn latest_in_range(
+        &self,
+        first: RecordingId,
+        last: RecordingId,
+    ) -> Result<Option<RecordingDescriptor>, StorageError> {
+        if first > last {
+            return Ok(None);
+        }
+        self.index
+            .range(first..=last)
+            .next_back()
+            .map(|(_, &entry)| self.read(entry))
+            .transpose()
+    }
+
     pub(super) fn pending_recordings(&self) -> Result<Vec<RecordingDescriptor>, StorageError> {
         let mut pending = Vec::new();
         let stop_offset = descriptor_layout().fixed[6].offset as u64;

@@ -1,0 +1,235 @@
+//! Typed commands encode against the pinned Archive schema.
+
+use super::{Awaiting, ClientError, NULL, wire};
+use crate::storage::RecordingId;
+
+pub enum SourceLocation {
+    Local,
+    Remote,
+}
+pub enum PositionKind {
+    Start,
+    Active,
+    Stop,
+    Maximum,
+}
+
+pub enum Request<'a> {
+    StartRecording {
+        channel: &'a str,
+        stream: i32,
+        source: SourceLocation,
+        auto_stop: bool,
+    },
+    StopRecording {
+        subscription: i64,
+    },
+    StopRecordingById {
+        id: RecordingId,
+    },
+    StopRecordingByChannel {
+        stream: i32,
+        channel: &'a str,
+    },
+    RecordingPosition {
+        id: RecordingId,
+        kind: PositionKind,
+    },
+    ListRecording {
+        id: RecordingId,
+    },
+    ListRecordings {
+        from: RecordingId,
+        count: u32,
+        filter: Option<(i32, &'a str)>,
+    },
+    FindLastMatching {
+        from: RecordingId,
+        session_id: i32,
+        stream: i32,
+        channel: &'a str,
+    },
+    ListSubscriptions {
+        from: u32,
+        count: u32,
+        stream: Option<i32>,
+        channel: &'a str,
+    },
+    Replay {
+        id: RecordingId,
+        position: i64,
+        length: i64,
+        channel: &'a str,
+        stream: i32,
+        counter: Option<i32>,
+    },
+    StopReplay {
+        replay: i64,
+    },
+    StopAllReplays {
+        recording: Option<RecordingId>,
+    },
+}
+
+impl Request<'_> {
+    pub(super) fn encode(
+        self,
+        [session, correlation]: [i64; 2],
+    ) -> Result<(Vec<u8>, Awaiting), ClientError> {
+        let command = |id, fields: &[i64], variables: &[&[u8]]| {
+            Ok((wire(id, fields, variables)?, Awaiting::Command))
+        };
+        let positive_count = |count| {
+            if count == 0 || count > i32::MAX as u32 {
+                return Err(ClientError::Protocol("listing count is out of range"));
+            }
+            Ok(i64::from(count))
+        };
+        match self {
+            Self::StartRecording {
+                channel,
+                stream,
+                source,
+                auto_stop,
+            } => command(
+                63,
+                &[
+                    session,
+                    correlation,
+                    i64::from(stream),
+                    i64::from(matches!(source, SourceLocation::Remote)),
+                    i64::from(auto_stop),
+                ],
+                &[channel.as_bytes()],
+            ),
+            Self::StopRecording { subscription } => {
+                command(14, &[session, correlation, subscription], &[])
+            }
+            Self::StopRecordingById { id } => command(65, &[session, correlation, id.0], &[]),
+            Self::StopRecordingByChannel { stream, channel } => command(
+                5,
+                &[session, correlation, i64::from(stream)],
+                &[channel.as_bytes()],
+            ),
+            Self::RecordingPosition { id, kind } => command(
+                match kind {
+                    PositionKind::Start => 52,
+                    PositionKind::Active => 12,
+                    PositionKind::Stop => 15,
+                    PositionKind::Maximum => 67,
+                },
+                &[session, correlation, id.0],
+                &[],
+            ),
+            Self::ListRecording { id } => Ok((
+                wire(10, &[session, correlation, id.0], &[])?,
+                Awaiting::Recordings(1),
+            )),
+            Self::ListRecordings {
+                from,
+                count,
+                filter,
+            } => {
+                let size = positive_count(count)?;
+                let bytes = if let Some((stream, channel)) = filter {
+                    wire(
+                        9,
+                        &[session, correlation, from.0, size, i64::from(stream)],
+                        &[channel.as_bytes()],
+                    )?
+                } else {
+                    wire(8, &[session, correlation, from.0, size], &[])?
+                };
+                Ok((bytes, Awaiting::Recordings(count)))
+            }
+            Self::FindLastMatching {
+                from,
+                session_id,
+                stream,
+                channel,
+            } => command(
+                16,
+                &[
+                    session,
+                    correlation,
+                    from.0,
+                    i64::from(session_id),
+                    i64::from(stream),
+                ],
+                &[channel.as_bytes()],
+            ),
+            Self::ListSubscriptions {
+                from,
+                count,
+                stream,
+                channel,
+            } => Ok((
+                wire(
+                    17,
+                    &[
+                        session,
+                        correlation,
+                        i64::from(from),
+                        positive_count(count)?,
+                        i64::from(stream.is_some()),
+                        i64::from(stream.unwrap_or_default()),
+                    ],
+                    &[channel.as_bytes()],
+                )?,
+                Awaiting::Subscriptions(count),
+            )),
+            Self::Replay {
+                id,
+                position,
+                length,
+                channel,
+                stream,
+                counter,
+            } => {
+                if crate::recording::control::response_mode(channel) {
+                    return Err(ClientError::Protocol(
+                        "the Rust client requires a fixed replay channel",
+                    ));
+                }
+                if let Some(counter) = counter {
+                    command(
+                        18,
+                        &[
+                            session,
+                            correlation,
+                            id.0,
+                            position,
+                            length,
+                            i64::from(counter),
+                            i64::from(stream),
+                            NULL,
+                            NULL,
+                        ],
+                        &[channel.as_bytes()],
+                    )
+                } else {
+                    command(
+                        6,
+                        &[
+                            session,
+                            correlation,
+                            id.0,
+                            position,
+                            length,
+                            i64::from(stream),
+                            NULL,
+                            NULL,
+                        ],
+                        &[channel.as_bytes()],
+                    )
+                }
+            }
+            Self::StopReplay { replay } => command(7, &[session, correlation, replay], &[]),
+            Self::StopAllReplays { recording } => command(
+                19,
+                &[session, correlation, recording.map_or(NULL, |id| id.0)],
+                &[],
+            ),
+        }
+    }
+}

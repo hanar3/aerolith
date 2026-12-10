@@ -314,6 +314,14 @@ impl ArchiveStorage {
         self.catalog.recordings_from(id, limit)
     }
 
+    pub(crate) fn latest_in_range(
+        &self,
+        first: RecordingId,
+        last: RecordingId,
+    ) -> Result<Option<RecordingDescriptor>, StorageError> {
+        self.catalog.latest_in_range(first, last)
+    }
+
     pub(crate) fn read_replay_frame<'a>(
         &self,
         cursor: &mut SegmentCursor,
