@@ -175,3 +175,28 @@ python3 tools/reference/storage_handoff.py \
 Catalog sync uses the configured data or data-and-metadata flush at each publication boundary. At nonzero segment sync levels the owner forces a completed block and synchronizes new segment files and directory entries before reporting progress. A failed rollover reports an error and leaves the recording unfinished for recovery. The process-kill test demonstrates restart after abrupt process exit. Power-loss durability remains unverified.
 
 Use a colocated mark and a checksum-free source archive. The checksum mode is configuration and is not encoded as a catalog flag. A nonzero descriptor checksum causes open to fail. M2 rejects legacy mark/catalog formats, split mark directories, and catalog descriptors larger than 1 MiB. Reopening a suspect page-straddling tail fails conservatively. Offline repair, checksummed storage, archive history edits, and active-reader coordination remain open. Coordinate fresh startup externally when switching runtimes. The tested cross-runtime check covers an existing live heartbeat, while Rust-to-Rust ownership also has an advisory file lock.
+
+## M3 recording verification
+
+On ARM64 macOS, the unmodified Java Archive client passed recording integration with the pinned Java and C Media Drivers through the experimental native Rust adapter. The service uses one owner thread and the same archive core exercised by the deterministic adapter. The native binary links Rust client code and relies on an external driver process.
+
+| Scenario | Observed result |
+| --- | --- |
+| IPC control connect, archive identity, start and stop requests | Pass. Includes start variants, stop by subscription or URI, and correlated duplicate-start and unknown-recording errors. |
+| IPC, UDP remote-source and local UDP spy data paths | Pass. UDP used loopback. Three concurrent subscriptions recorded four images with distinct catalog IDs. |
+| Type-100 counters, START/STOP signals and recording positions | Pass. The Java client discovered the counters and matched the stored progress and stop positions. |
+| Late join, live segment rollover and automatic stop | Pass. The fixture records across position 65,536 and verifies both files, the sparse prefix, and final position 65,600. |
+| Response backpressure and storage rejection | Deterministic adapter tests pass. A failed offer preserves the response, and a rejected frame advances neither subscriber nor recording position. |
+
+Build the standalone adapter with the SHA-256 verified `aeron-rs` 0.1.8 source package. The patch fixes ARM64 CnC padding, handles newer driver replies addressed to other clients, adds owner-scoped block polling with commit on success, and exposes recording counter updates and registration cancellation. The adapter checks CnC protocol version 0.2.0. It has no dependency on Aeron C libraries.
+
+```sh
+python3 tools/native-recording/build.py /path/to/aeron-rs-0.1.8.crate
+cargo build -p aerolith-archive --example storage_handoff --locked
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/recording_interop.py \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --aeronmd /path/to/aeronmd --recorder tools/native-recording/target/debug/aerolith-native-recording \
+  --reader target/debug/examples/storage_handoff
+```
+
+The M3 control subset is for trusted callers. Authentication, authorization, separate recording-event publications, channel option parity, extension, and additional runtime modes remain open. The experimental adapter's unsafe dependency, driver fault handling, Linux and multi-host execution, and native raw replay publication still require qualification. M3 establishes recording interoperability for the exercised paths.

@@ -245,6 +245,10 @@ pub struct ArchiveStorage {
 }
 
 impl ArchiveStorage {
+    pub(crate) fn archive_id(&self) -> i64 {
+        self.config.archive_id
+    }
+
     /// Opens a directory and recovers unfinished recordings before signaling readiness.
     /// Opened Java archives must use the pinned modern layout and checksum-free mode.
     pub fn open(directory: impl AsRef<Path>, config: StorageConfig) -> Result<Self, StorageError> {

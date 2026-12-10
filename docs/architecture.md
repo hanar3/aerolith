@@ -40,6 +40,10 @@ In dedicated mode, avoid assuming client handles are transferable. Construct and
 
 **Storage and shutdown.** One writable process owns the directory. Conductor serializes mutations and reserves recording/range use against worker starts. A destructive operation starts only when the relevant upstream state allows it and the affected readers/writers have reached the necessary handoff. Match stop-position persistence, signals and delete scheduling per operation. During shutdown, stop admission, request worker termination, collect terminal progress, release worker resources, persist catalog and close the mark file last. Validate fault outcomes around disk full, file creation/sync, rollover, catalog updates, deletion/rename, and process kill. The persistent format and sync policy follow [ADR 003](adr/003-storage.md).
 
+## M3 recording duty cycle
+
+`RecordingArchive` owns the transport and storage on the caller thread. Each duty cycle services control input, recording images and bounded outbound queues. Transport registration and response offers progress across passes. A start command returns the subscription registration ID when registration succeeds. Each admitted image gets its own descriptor and type-100 counter. The writer advances storage before the transport consumes the block and publishes the recording position. A stop writes the descriptor before retiring the counter and queuing the STOP signal. The IPC control path and local recording transport were exercised with both upstream drivers through the standalone native adapter.
+
 ## Replaceable transport
 
 The Archive owns a small transport interface and accepts an adapter at construction. The library and CLI can select the default native adapter, and tests can construct the same Archive core with a deterministic one. A replacement implements the same interface and can be selected for a new Archive instance without modifying control, recording, replay, catalog, or storage code.

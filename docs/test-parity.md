@@ -32,6 +32,13 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ArchiveMarkFileTest` lifecycle and active-owner rejection | `live_owner_and_invalid_config_are_rejected` and cross-runtime owner cases in `storage_handoff.py` | Partial. Each runtime rejects a stable active owner of the other. Split mark directories and simultaneous mixed-runtime startup remain unqualified. |
 | Java service storage and replay formats | `storage_handoff.py` plus `StorageHandoff.java` | Verified for the tested checksum-free IPC fixture. Java and Rust each append to a directory created by the other. Java verifies the Rust payload, position and reserved value. |
 
+## M3 recording evidence
+
+- `RecordingInterop.java` runs the unmodified Java Archive client against the Rust service with each pinned driver. It checks the IPC control handshake, duplicate start and unknown recording errors, type-100 counter discovery, position queries, START/STOP signals, multiple images, IPC/UDP/spy capture, live rollover and auto-stop. The harness verifies the resulting segment bytes. This covers parts of `BasicArchiveTest`, `ArchiveSystemTest` and `RecordingSessionTest.shouldRecordFragmentsFromImage`.
+- `recording_signals_and_progress_follow_storage_through_backpressure_and_auto_stop` exercises the same service with a deterministic adapter and checks response ordering and completion.
+- `invalid_registration_gets_correlated_error_and_rejected_block_does_not_advance` injects an asynchronous registration failure and malformed frame. The control error retains the request correlation and the invalid frame advances neither subscriber nor recording position.
+- Full upstream test ports, reference C client sessions, Linux execution and production adapter fault testing remain pending.
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.

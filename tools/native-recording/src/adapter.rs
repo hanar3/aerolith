@@ -1,0 +1,350 @@
+//! Experimental adapter for the pinned, patched native Aeron client.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use aerolith_archive::recording::{BlockPoll, ImageInfo, RecordingTransport};
+use aerolith_archive::transport::OfferOutcome;
+use aeron_rs::aeron::Aeron;
+use aeron_rs::concurrent::atomic_buffer::AtomicBuffer;
+use aeron_rs::concurrent::logbuffer::header::Header;
+use aeron_rs::context::Context;
+use aeron_rs::counter::Counter;
+use aeron_rs::publication::Publication;
+use aeron_rs::subscription::Subscription;
+use aeron_rs::utils::errors::{AeronError, GenericError};
+
+const BEGIN: u8 = 0x80;
+const END: u8 = 0x40;
+
+type SubscriptionHandle = Arc<Mutex<Subscription>>;
+type PublicationHandle = Arc<Mutex<Publication>>;
+
+pub struct NativeTransport {
+    // Drop handles before the owning Aeron client.
+    subscriptions: BTreeMap<i64, Option<SubscriptionHandle>>,
+    publications: BTreeMap<i64, Option<PublicationHandle>>,
+    counters: BTreeMap<i64, Option<Arc<Counter>>>,
+    fragments: BTreeMap<(i64, i64), Vec<u8>>,
+    client: Aeron,
+}
+
+impl NativeTransport {
+    pub fn connect(directory: String) -> io::Result<Self> {
+        let mut version = [0; 4];
+        File::open(Path::new(&directory).join("cnc.dat"))?.read_exact(&mut version)?;
+        if u32::from_le_bytes(version) != (2 << 8) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected Aeron CnC version 0.2.0",
+            ));
+        }
+        let mut context = Context::new();
+        context.set_aeron_dir(directory);
+        context.set_use_conductor_agent_invoker(true);
+        let client = Aeron::new(context).map_err(driver)?;
+        Ok(Self {
+            subscriptions: BTreeMap::new(),
+            publications: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            fragments: BTreeMap::new(),
+            client,
+        })
+    }
+
+    pub fn archive_id(&self) -> i64 {
+        self.client.client_id()
+    }
+
+    fn subscription(&mut self, id: i64) -> io::Result<Option<SubscriptionHandle>> {
+        let entry = self.subscriptions.get_mut(&id).ok_or_else(unknown)?;
+        if entry.is_none() {
+            match self.client.find_subscription(id) {
+                Ok(handle) => *entry = Some(handle),
+                Err(AeronError::SubscriptionNotReady(_)) => {}
+                Err(error) => {
+                    self.subscriptions.remove(&id);
+                    return Err(driver(error));
+                }
+            }
+        }
+        Ok(entry.clone())
+    }
+
+    fn publication_handle(&mut self, id: i64) -> io::Result<Option<PublicationHandle>> {
+        let entry = self.publications.get_mut(&id).ok_or_else(unknown)?;
+        if entry.is_none() {
+            match self.client.find_publication(id) {
+                Ok(handle) => *entry = Some(handle),
+                Err(AeronError::PublicationNotReady(_)) => {}
+                Err(error) => {
+                    self.publications.remove(&id);
+                    return Err(driver(error));
+                }
+            }
+        }
+        Ok(entry.clone())
+    }
+}
+
+impl RecordingTransport for NativeTransport {
+    fn drive(&mut self) -> io::Result<usize> {
+        let work = self.client.conductor_agent_invoker().invoke();
+        if self.client.conductor_agent_invoker().is_closed() {
+            return Err(io::Error::other("Aeron client conductor closed"));
+        }
+        Ok(work.max(0) as usize)
+    }
+
+    fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {
+        let id = self
+            .client
+            .add_subscription(CString::new(channel)?, stream_id)
+            .map_err(driver)?;
+        self.subscriptions.insert(id, None);
+        Ok(id)
+    }
+
+    fn remove_subscription(&mut self, subscription: i64) -> io::Result<()> {
+        self.fragments.retain(|&(id, _), _| id != subscription);
+        if self.subscriptions.contains_key(&subscription) {
+            // Lookup clears the conductor's temporary handle cache if the
+            // registration completed just before this request was cancelled.
+            let _handle = self.subscription(subscription)?;
+            if let Some(None) = self.subscriptions.remove(&subscription) {
+                self.client
+                    .cancel_subscription(subscription)
+                    .map_err(driver)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn images(&mut self, subscription: i64, limit: usize, out: &mut Vec<i64>) -> io::Result<bool> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(false);
+        };
+        let handle = lock(&handle)?;
+        for image in handle.images().iter().take(limit) {
+            out.push(image.correlation_id());
+        }
+        self.fragments
+            .retain(|&(id, image), _| id != subscription || handle.has_image(image));
+        Ok(true)
+    }
+
+    fn image_info(&mut self, subscription: i64, image: i64) -> io::Result<Option<ImageInfo>> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(None);
+        };
+        let handle = lock(&handle)?;
+        let Some(image) = handle
+            .images()
+            .iter()
+            .find(|entry| entry.correlation_id() == image)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ImageInfo {
+            join_position: image.join_position(),
+            initial_term_id: image.initial_term_id(),
+            term_length: u32::try_from(image.term_buffer_length()).map_err(io::Error::other)?,
+            mtu_length: u32::try_from(image.mtu_length()).map_err(io::Error::other)?,
+            session_id: image.session_id(),
+            source_identity: image
+                .source_identity()
+                .into_string()
+                .map_err(io::Error::other)?,
+        }))
+    }
+
+    fn poll_control(
+        &mut self,
+        subscription: i64,
+        image: i64,
+        out: &mut [u8],
+    ) -> io::Result<Option<usize>> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(None);
+        };
+        let mut handle = lock(&handle)?;
+        let Some(index) = handle
+            .images()
+            .iter()
+            .position(|entry| entry.correlation_id() == image)
+        else {
+            return Ok(None);
+        };
+        let Some(aeron_image) = handle.image_by_index(index) else {
+            return Ok(None);
+        };
+        let key = (subscription, image);
+        let mut complete = None;
+        aeron_image.poll(
+            &mut |buffer, offset, length, header: &Header| {
+                let bytes = buffer.as_sub_slice(offset, length);
+                let flags = header.flags();
+                if flags & BEGIN != 0 {
+                    self.fragments.remove(&key);
+                    if bytes.len() <= out.len() {
+                        if flags & END != 0 {
+                            out[..bytes.len()].copy_from_slice(bytes);
+                            complete = Some(bytes.len());
+                        } else {
+                            self.fragments.insert(key, bytes.to_vec());
+                        }
+                    }
+                } else if let Some(partial) = self.fragments.get_mut(&key) {
+                    if bytes.len() > out.len() - partial.len() {
+                        self.fragments.remove(&key);
+                    } else {
+                        partial.extend_from_slice(bytes);
+                        if flags & END != 0 {
+                            out[..partial.len()].copy_from_slice(partial);
+                            complete = Some(partial.len());
+                            self.fragments.remove(&key);
+                        }
+                    }
+                }
+            },
+            1,
+        );
+        Ok(complete)
+    }
+
+    fn poll_block(
+        &mut self,
+        subscription: i64,
+        image: i64,
+        limit: usize,
+        consume: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<BlockPoll> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(BlockPoll::Idle);
+        };
+        let handle = lock(&handle)?;
+        let Some(image) = handle
+            .images()
+            .iter()
+            .find(|entry| entry.correlation_id() == image)
+        else {
+            return Ok(BlockPoll::EndOfImage);
+        };
+        let limit = i32::try_from(limit).map_err(io::Error::other)?;
+        if image.try_block_poll(limit, consume) > 0 {
+            Ok(BlockPoll::Consumed)
+        } else if image.is_end_of_stream() || image.is_closed() {
+            Ok(BlockPoll::EndOfImage)
+        } else {
+            Ok(BlockPoll::Idle)
+        }
+    }
+
+    fn publication(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {
+        let id = self
+            .client
+            .add_publication(CString::new(channel)?, stream_id)
+            .map_err(driver)?;
+        self.publications.insert(id, None);
+        Ok(id)
+    }
+
+    fn offer(&mut self, publication: i64, message: &[u8]) -> io::Result<OfferOutcome> {
+        let Some(handle) = self.publication_handle(publication)? else {
+            return Ok(OfferOutcome::NotConnected);
+        };
+        let mut scratch = [0; 512];
+        let bytes = scratch
+            .get_mut(..message.len())
+            .ok_or_else(|| io::Error::other("control response too long"))?;
+        bytes.copy_from_slice(message);
+        // The adapter owns the scratch bytes until the synchronous offer returns.
+        match lock(&handle)?.offer(AtomicBuffer::wrap_slice(bytes)) {
+            Ok(_) => Ok(OfferOutcome::Published),
+            Err(AeronError::NotConnected) => Ok(OfferOutcome::NotConnected),
+            Err(AeronError::BackPressured) => Ok(OfferOutcome::BackPressured),
+            Err(AeronError::AdminAction) => Ok(OfferOutcome::AdminAction),
+            Err(AeronError::PublicationClosed) => Ok(OfferOutcome::Closed),
+            Err(AeronError::MaxPositionExceeded) => Ok(OfferOutcome::MaxPositionExceeded),
+            Err(error) => Err(driver(error)),
+        }
+    }
+
+    fn remove_publication(&mut self, publication: i64) -> io::Result<()> {
+        if self.publications.contains_key(&publication) {
+            let _handle = self.publication_handle(publication)?;
+            if let Some(None) = self.publications.remove(&publication) {
+                self.client
+                    .cancel_publication(publication)
+                    .map_err(driver)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_counter(&mut self, type_id: i32, key: &[u8], label: &str) -> io::Result<i64> {
+        let id = self
+            .client
+            .add_counter(type_id, key, label)
+            .map_err(driver)?;
+        self.counters.insert(id, None);
+        Ok(id)
+    }
+
+    fn set_counter(&mut self, counter: i64, position: i64) -> io::Result<bool> {
+        let entry = self.counters.get_mut(&counter).ok_or_else(unknown)?;
+        if entry.is_none() {
+            match self.client.find_counter(counter) {
+                Ok(handle) => *entry = Some(handle),
+                Err(AeronError::Generic(GenericError::CounterNotReadyYet { .. })) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(driver(error)),
+            }
+        }
+        entry
+            .as_ref()
+            .expect("registered counter")
+            .set_release(position);
+        Ok(true)
+    }
+
+    fn remove_counter(&mut self, counter: i64) -> io::Result<()> {
+        if let Some(entry) = self.counters.remove(&counter)
+            && entry.is_none()
+        {
+            match self.client.find_counter(counter) {
+                Ok(handle) => drop(handle),
+                Err(AeronError::Generic(GenericError::CounterNotReadyYet { .. })) => {
+                    self.client.cancel_counter(counter).map_err(driver)?;
+                }
+                Err(error) => return Err(driver(error)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
+    mutex
+        .lock()
+        .map_err(|_| io::Error::other("Aeron handle lock is poisoned"))
+}
+
+fn driver(error: AeronError) -> io::Error {
+    let kind = match error {
+        AeronError::IllegalArgument(_)
+        | AeronError::RegistrationException(_, _)
+        | AeronError::ChannelEndpointException(_, _) => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error.to_string())
+}
+
+fn unknown() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "unknown Aeron registration")
+}

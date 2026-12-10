@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Run an unmodified Java Archive client against the experimental Rust recorder."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+
+from driver_probe import wait_ready
+
+
+@contextmanager
+def process(command, **kwargs):
+    child = subprocess.Popen(command, **kwargs)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for argument in ["jdk", "jar", "aeronmd", "recorder", "reader"]:
+        parser.add_argument(f"--{argument}", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="aerolith-recording-") as directory:
+        root = Path(directory)
+        classpath = os.pathsep.join((str(root), str(args.jar)))
+        java = [args.jdk / "bin/java", "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+        source = Path(__file__).with_name("RecordingInterop.java")
+        subprocess.run([args.jdk / "bin/javac", "-cp", args.jar, "-d", root, source],
+                       check=True, timeout=25)
+        for name in ["Java", "C"]:
+            driver_dir = root / (name + "-driver")
+            archive_dir = root / (name + "-archive")
+            driver_command = java + [f"-Daeron.dir={driver_dir}", "-cp", args.jar,
+                                     "io.aeron.driver.MediaDriver"] if name == "Java" else [args.aeronmd]
+            env = dict(os.environ, AERON_DIR=str(driver_dir))
+            with process(driver_command, env=env) as driver:
+                if not wait_ready(driver, driver_dir / "cnc.dat"):
+                    raise RuntimeError(f"{name} driver failed to start")
+                with process([args.recorder, driver_dir, archive_dir], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True) as server:
+                    ready, _, _ = select.select([server.stdout], [], [], 10)
+                    if not ready or server.stdout.readline().strip() != "READY":
+                        raise RuntimeError("Rust recording service failed to start")
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, \
+                         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+                        first.bind(("127.0.0.1", 0))
+                        second.bind(("127.0.0.1", 0))
+                        ports = [str(sock.getsockname()[1]) for sock in (first, second)]
+                    subprocess.run(java + ["-cp", classpath, "RecordingInterop", driver_dir, *ports],
+                                   check=True, timeout=30)
+                    server.communicate(input="\n", timeout=10)
+                    if server.returncode != 0:
+                        raise RuntimeError("Rust recording service did not shut down cleanly")
+            for recording in range(4):
+                subprocess.run([args.reader, "read", archive_dir, str(recording), "java"],
+                               check=True, timeout=10)
+            first_segment = (archive_dir / "4-0.rec").read_bytes()
+            next_segment = (archive_dir / "4-65536.rec").read_bytes()
+            if (len(first_segment) != 65536 or len(next_segment) != 65536
+                    or any(first_segment[:65472])
+                    or first_segment[65504:65508] != b"java"
+                    or next_segment[32:36] != b"java"):
+                raise RuntimeError(f"{name} driver rollover produced incorrect segment bytes")
+            print(f"{name} driver: IPC, UDP, spy, multi-image capture, rollover and auto-stop passed.",
+                  flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,113 @@
+--- a/src/utils/misc.rs
++++ b/src/utils/misc.rs
+@@ -24 +24,2 @@
+-pub const CACHE_LINE_LENGTH: Index = CACHE_LINE_SIZE as Index;
++// The cache-line padding is part of the Aeron driver ABI.
++pub const CACHE_LINE_LENGTH: Index = 64;
+--- a/src/image.rs
++++ b/src/image.rs
+@@ -679,20 +679,41 @@
+-        if !self.is_closed() {
+-            let position = self.subscriber_position.get();
+-            let term_offset = position as Index & self.term_length_mask;
+-            let index = log_buffer_descriptor::index_by_position(position, self.position_bits_to_shift);
+-            assert!((0..log_buffer_descriptor::PARTITION_COUNT).contains(&index));
+-            let term_buffer = self.term_buffers[index as usize];
+-            let limit_offset: Index = min(term_offset + block_length_limit, term_buffer.capacity());
+-            let resulting_offset: Index = scan(&term_buffer, term_offset, limit_offset);
+-            let length: Index = resulting_offset - term_offset;
+-
+-            if resulting_offset > term_offset {
+-                let term_id = term_buffer.get::<i32>(term_offset + *data_frame_header::TERM_ID_FIELD_OFFSET);
+-                block_handler(&term_buffer, term_offset, length, self.session_id, term_id);
+-
+-                self.subscriber_position.set_ordered(position + length as i64);
+-            }
+-            length
+-        } else {
+-            0
+-        }
++        self.consume_block(block_length_limit, |buffer, offset, length| {
++            let term_id = buffer.get::<i32>(offset + *data_frame_header::TERM_ID_FIELD_OFFSET);
++            block_handler(buffer, offset, length, self.session_id, term_id);
++            true
++        })
++    }
++
++    /// The callback borrows only the committed block. The subscriber position
++    /// keeps that range available until the callback succeeds.
++    pub fn try_block_poll(&self, limit: Index, mut consume: impl FnMut(&[u8]) -> bool) -> Index {
++        self.consume_block(limit, |buffer, offset, length| {
++            let physical_length = if frame_descriptor::is_padding_frame(buffer, offset) {
++                data_frame_header::LENGTH
++            } else {
++                length
++            };
++            consume(buffer.as_sub_slice(offset, physical_length))
++        })
++    }
++
++    fn consume_block(&self, limit: Index, mut consume: impl FnMut(&AtomicBuffer, Index, Index) -> bool) -> Index {
++        if self.is_closed() || limit <= 0 {
++            return 0;
++        }
++        let position = self.subscriber_position.get();
++        let offset = position as Index & self.term_length_mask;
++        let index = log_buffer_descriptor::index_by_position(position, self.position_bits_to_shift);
++        let buffer = self.term_buffers[index as usize];
++        let end = scan(&buffer, offset, min(offset.saturating_add(limit), buffer.capacity()));
++        let length = end - offset;
++        if length > 0 && end <= buffer.capacity() && consume(&buffer, offset, length) {
++            self.subscriber_position.set_ordered(position + i64::from(length));
++            return length;
++        }
++        0
++    }
++
++    pub fn mtu_length(&self) -> Index {
++        log_buffer_descriptor::mtu_length(
++            &self.log_buffers.atomic_buffer(log_buffer_descriptor::LOG_META_DATA_SECTION_INDEX)
++        )
+--- a/src/counter.rs
++++ b/src/counter.rs
+@@ -72,0 +73,5 @@
++    /// Publish the new counter value with release ordering.
++    pub fn set_release(&self, value: i64) {
++        self.atomic_counter.set_ordered(value);
++    }
++
+--- a/src/aeron.rs
++++ b/src/aeron.rs
+@@ -513,0 +514,15 @@
++    /// Cancel a subscription registration before the owner acquires its handle.
++    pub fn cancel_subscription(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_subscription(id, Vec::new())
++    }
++
++    /// Cancel a publication registration before the owner acquires its handle.
++    pub fn cancel_publication(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_publication(id)
++    }
++
++    /// Cancel a counter registration before the owner acquires its handle.
++    pub fn cancel_counter(&mut self, id: i64) -> Result<(), AeronError> {
++        self.conductor.lock().expect("Mutex poisoned").release_counter(id)
++    }
++
+--- a/src/command/control_protocol_events.rs
++++ b/src/command/control_protocol_events.rs
+@@ -50 +50 @@
+-    ResponseOnUnavailableCounter = 0xF9,
++    ResponseOnUnavailableCounter = 0xF09,
+@@ -51,0 +52,2 @@
++    ResponseOnStaticCounter = 0xF0B,
++    ResponseOnNextAvailableSessionId = 0xF0D,
+@@ -94,0 +97,2 @@
++            0xF0B => Self::ResponseOnStaticCounter,
++            0xF0D => Self::ResponseOnNextAvailableSessionId,
+--- a/src/driver_listener_adapter.rs
++++ b/src/driver_listener_adapter.rs
+@@ -193,0 +194,3 @@
++                // This client never issues these commands. The CnC broadcast also
++                // includes responses addressed to other clients of the driver.
++                AeronCommand::ResponseOnStaticCounter | AeronCommand::ResponseOnNextAvailableSessionId => {}

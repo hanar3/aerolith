@@ -5,3 +5,6 @@ pub mod transport;
 
 #[cfg(unix)]
 pub mod storage;
+
+#[cfg(unix)]
+pub mod recording;
