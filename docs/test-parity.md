@@ -22,6 +22,16 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 - `variable_length_and_output_capacity_are_checked`, proper-prefix truncations of reference vectors, the segment geometry property loop, and the decoder fuzz target exercise malformed and boundary inputs.
 - `invalid_block_and_overflow_do_not_reach_the_adapter` and `replay_accepts_partial_padding_header_at_term_boundary_then_data_in_the_next_term` exercise checked replay handoff.
 
+## M2 storage evidence
+
+| Upstream behavior | Rust or interoperability test | Status |
+| --- | --- | --- |
+| `CatalogTest` entry framing, index lookup and growth | `catalog_refuses_corruption_and_capacity_without_consuming_an_id`, `preserves_reserved_ids_and_grows_catalog_for_variable_descriptors` | Partial. Growth, limits, malformed lengths and ID reservation pass. Catalog replacement and checksum cases are pending. |
+| `RecordingWriterTest` segment creation, sparse join and padding writes | `writes_concurrent_recordings_with_sparse_join_padding_and_rollover` and `failed_segment_rollover_poisons_writer_and_recovery_keeps_written_frame` | Partial. Direct storage tests verify frame bytes and positions with injected file collision. Live image and recorder plumbing are pending. |
+| `CatalogTest` recovery and page-straddle validation | `reopening_unfinished_recording_stops_before_a_physically_truncated_frame`, `rejects_a_possibly_torn_final_page_straddling_frame` and the process-kill handoff case | Partial. Exact unfinished stop and refusal of a suspicious tail pass. Offline verification and repair remain pending. |
+| `ArchiveMarkFileTest` lifecycle and active-owner rejection | `live_owner_and_invalid_config_are_rejected` and cross-runtime owner cases in `storage_handoff.py` | Partial. Each runtime rejects a stable active owner of the other. Split mark directories and simultaneous mixed-runtime startup remain unqualified. |
+| Java service storage and replay formats | `storage_handoff.py` plus `StorageHandoff.java` | Verified for the tested checksum-free IPC fixture. Java and Rust each append to a directory created by the other. Java verifies the Rust payload, position and reserved value. |
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.

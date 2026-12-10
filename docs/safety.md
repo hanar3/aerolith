@@ -1,6 +1,6 @@
 # Safety and failure invariants
 
-The M1 production crates forbid unsafe Rust and the first-party unsafe inventory is empty. The standalone native probe reaches unsafe code through its experimental dependency and is outside the production workspace. Before adopting a native client, audit reachable dependency unsafe code, including forked code and syscalls or memory mapping behind safe APIs.
+The production crates forbid unsafe Rust and the first-party unsafe inventory is empty. The standalone native probe reaches unsafe code through its experimental dependency and is outside the production workspace. Before adopting a native client, audit reachable dependency unsafe code, including forked code and syscalls or memory mapping behind safe APIs.
 
 ## Invariants to establish
 

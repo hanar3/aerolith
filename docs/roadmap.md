@@ -1,12 +1,12 @@
 # Implementation roadmap
 
-The maintainer approved the M0 direction with a replaceable transport from the first implementation. M1 code and reference verification are in the repository. Native frame-level transport remains unqualified.
+The maintainer approved the M0 direction with a replaceable transport from the first implementation. M1 codecs and M2 storage foundations are verified for their documented scope. Native frame-level transport remains unqualified.
 
 | Milestone | Scope and dependencies | Exit evidence |
 | --- | --- | --- |
 | M0 | Pin upstreams, inventory behaviors and tests, design architecture and transport fallback, document licensing and performance method | Review [architecture](architecture.md), [evidence](upstream-analysis.md), [compatibility](compatibility.md) and [ADRs](adr/README.md). |
 | M1 | Checked SBE and disk frame foundations. Define the Archive-owned replay publication interface, test it with a deterministic adapter, and qualify a native candidate for that interface. Establish the JVM and C reference harness. | Deterministic generation, Java/C golden bytes, property and fuzz corpus. Deterministic replay contract passes. Stock candidate fails CnC attach on macOS ARM64. A diagnostic patch passes ordinary IPC/UDP. Raw replay adapter and shared native contract checks remain open. See [M1 reference verification](compatibility.md#m1-reference-verification). |
-| M2 | Catalog, segment positional I/O and mark ownership. Depends on M1 format work. | Real directories opened in both directions for this slice, basic recovery and sync ordering demonstrated with failure injection. |
+| M2 | Implemented catalog, segment I/O, stopped readers and mark ownership for modern checksum-free directories. | Java↔Rust handoff, replay, active-owner checks, process-kill recovery, and injected rollover and catalog boundary cases pass on ARM64 macOS. See [M2 storage verification](compatibility.md#m2-storage-verification). |
 | M3 | Minimal runnable control slice for start/stop, plus recording, counters and spy handling. Depends on M1 transport and M2. | Unmodified client can create and stop IPC/UDP recording. Verify written bytes with rollover, errors, multiple images and durability levels. |
 | M4 | Replay bounded, open and active, cancellation and backpressure. Depends on M3. | End-to-end record/replay using an unmodified client. Match positions during term transitions, padding, slow consumers and counter close/reuse. |
 | M5 | Full control lifecycle and Rust client, including authentication, authorization, listing, errors, response channels and asynchronous polling. Build on minimal control from M3/M4. | Java and C clients ↔ applicable Rust interfaces with golden/differential results, capacity and timeout behavior. |

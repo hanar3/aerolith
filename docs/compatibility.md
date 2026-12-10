@@ -107,7 +107,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 JAVA_HOME=/path/to/jdk tools/reference/vectors.sh /path/to/aeron-all-1.54.3.jar /path/to/sbe-all-1.42.1.jar
 ```
 
-The reference harness compares all 49 Archive templates and the mark template with the Java codecs. It generates C codecs separately with SBE 1.42.1 and compares authentication connect and control response vectors. Known-version decoding checks fixed and variable bounds. Higher acting versions can carry additional trailing fields. Catalog records use their own framing and body decoder. Opening a reference directory belongs to M2.
+The reference harness compares all 49 Archive templates and the mark template with the Java codecs. It generates C codecs separately with SBE 1.42.1 and compares authentication connect and control response vectors. Known-version decoding checks fixed and variable bounds. Higher acting versions can carry additional trailing fields. Catalog records use their own framing and body decoder. See M2 storage verification for cross-runtime directory handoffs.
 
 | Maven artifact | SHA-256 |
 | --- | --- |
@@ -149,3 +149,29 @@ python3 tools/reference/driver_probe.py \
 The stock `aeron-rs` 0.1.8 release panicked during CnC attach on ARM64 macOS with both drivers. The drivers use a fixed 64-byte layout, giving a 768-byte ring trailer. The candidate derives that trailer from its cache-line dependency's 32-byte ARM64 constant and subtracts 384 bytes instead. It sees capacity 1,048,960 (1 MiB plus 384) and rejects it as non-power-of-two. [Candidate ring layout](https://github.com/UnitedTraders/aeron-rs/blob/7a384d2de50ba040a05756655ab6053c41b54e8b/src/concurrent/ring_buffer.rs) · [Pinned C ring layout](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-client/src/main/c/concurrent/aeron_rb.h)
 
 A temporary diagnostic build set `CACHE_LINE_LENGTH = 64` in the candidate's `src/utils/misc.rs`. With that one change, ordinary publication and receipt over IPC and UDP passed with each driver, reaching publication position 64. This experiment leaves the remaining shared-memory layouts, shutdown behavior, Linux x86_64, and native frame-level replay unverified. The diagnostic client still lacks raw block and padding publication. Production code has no dependency on it. The checked replay interface and deterministic adapter tests are in the archive crate.
+
+## M2 storage verification
+
+The Unix storage owner implements the modern checksum-free catalog and segment format, a colocated mark file, stopped recording readers and basic recovery. The catalog maintains descriptor offsets and reads entries on demand. Records can grow the catalog within the configured limit. Segment writes are positional and preserve aligned Aeron data and reserved values. Padding writes just its header and advances the complete logical length. The stopped reader takes a caller-owned buffer and returns a borrowed frame.
+
+| Scenario | Result on ARM64 macOS with Aeron 1.54.3 and JDK 25 |
+| --- | --- |
+| Java creates and records, Rust opens and reads, Rust appends another recording, Java reopens and replays | Pass. Both assign the next recording identifier, and Java can also append after the Rust writer closes. |
+| Rust creates a fresh archive and Java replays the recording | Pass. Exact payload, reserved value and stop/replay position. |
+| Java and Rust each attempt to open a directory with a stable live owner from the other runtime | Pass. Each rejects the active mark. |
+| Kill the Rust process after a frame write and before recording stop, wait for the mark to expire, recover in Rust and replay in Java | Pass. Recovery preserves the frame and persists the recovered stop position. |
+| Catalog and segment failure cases | Rust tests cover interrupted ID reservation, capacity limits, invalid catalog lengths, short physical tails, suspected torn page straddles, and a failing rollover file creation. |
+
+Run from the repository root with the same pinned Aeron JAR used for M1.
+
+```sh
+cargo test --workspace --locked --offline
+cargo build -p aerolith-archive --example storage_handoff --locked --offline
+python3 tools/reference/storage_handoff.py \
+  --rust target/debug/examples/storage_handoff \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar
+```
+
+Catalog sync uses the configured data or data-and-metadata flush at each publication boundary. At nonzero segment sync levels the owner forces a completed block and synchronizes new segment files and directory entries before reporting progress. A failed rollover reports an error and leaves the recording unfinished for recovery. The process-kill test demonstrates restart after abrupt process exit. Power-loss durability remains unverified.
+
+Use a colocated mark and a checksum-free source archive. The checksum mode is configuration and is not encoded as a catalog flag. A nonzero descriptor checksum causes open to fail. M2 rejects legacy mark/catalog formats, split mark directories, and catalog descriptors larger than 1 MiB. Reopening a suspect page-straddling tail fails conservatively. Offline repair, checksummed storage, archive history edits, and active-reader coordination remain open. Coordinate fresh startup externally when switching runtimes. The tested cross-runtime check covers an existing live heartbeat, while Rust-to-Rust ownership also has an advisory file lock.

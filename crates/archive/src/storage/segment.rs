@@ -1,0 +1,389 @@
+//! Archive segment positions and positional frame I/O.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use aerolith_codec::frame::{
+    DATA_HEADER_LENGTH, FRAME_ALIGNMENT, FrameError, FrameHeader, FrameKind, segment_base_position,
+    split_frame,
+};
+
+use super::{RecordingDescriptor, RecordingId, RecordingSpec, StorageError, SyncLevel, corrupt};
+
+const RECOVERY_PAGE: u64 = 4096;
+
+/// A checked stored frame borrowed from the caller's buffer.
+#[derive(Debug)]
+pub struct StoredFrame<'a> {
+    pub position: i64,
+    pub header: FrameHeader,
+    /// Aligned data bytes, or the 32-byte padding header.
+    pub bytes: &'a [u8],
+}
+
+/// A synchronous frame cursor bounded by a stopped descriptor's position.
+pub struct RecordingReader<'a> {
+    directory: &'a Path,
+    recording: RecordingDescriptor,
+    position: i64,
+    stop: i64,
+    segment: Option<(i64, File)>,
+}
+
+impl<'a> RecordingReader<'a> {
+    pub(super) fn new(
+        directory: &'a Path,
+        recording: RecordingDescriptor,
+    ) -> Result<Self, StorageError> {
+        let stop = recording
+            .stop_position
+            .ok_or(StorageError::RecordingActive(recording.id))?;
+        Ok(Self {
+            directory,
+            position: recording.stream.start_position,
+            stop,
+            recording,
+            segment: None,
+        })
+    }
+
+    pub fn position(&self) -> i64 {
+        self.position
+    }
+
+    /// Reads the next stored frame. The cursor stays at the same position on error.
+    pub fn next<'b>(
+        &mut self,
+        output: &'b mut [u8],
+    ) -> Result<Option<StoredFrame<'b>>, StorageError> {
+        if self.position == self.stop {
+            return Ok(None);
+        }
+        let stream = &self.recording.stream;
+        let base = segment_base_position(
+            stream.start_position,
+            self.position,
+            stream.term_length,
+            stream.segment_length,
+        )?;
+        if self
+            .segment
+            .as_ref()
+            .is_none_or(|(current, _)| *current != base)
+        {
+            let file = File::open(segment_path(self.directory, self.recording.id, base))?;
+            self.segment = Some((base, file));
+        }
+        let (_, file) = self.segment.as_ref().expect("segment is open");
+        let offset = (self.position - base) as u64;
+        let mut header_bytes = [0; DATA_HEADER_LENGTH];
+        file.read_exact_at(&mut header_bytes, offset)?;
+        let header = FrameHeader::read(&header_bytes)?;
+        validate_header(stream, header, self.position, false)?;
+        let aligned = header.aligned_length()?;
+        let next = advance(self.position, aligned)?;
+        if next > self.stop || offset + aligned as u64 > u64::from(stream.segment_length) {
+            return Err(FrameError::InvalidLength.into());
+        }
+        let physical = if header.kind == FrameKind::Padding {
+            DATA_HEADER_LENGTH
+        } else {
+            aligned
+        };
+        let bytes = output
+            .get_mut(..physical)
+            .ok_or(StorageError::BufferTooSmall { required: physical })?;
+        bytes[..DATA_HEADER_LENGTH].copy_from_slice(&header_bytes);
+        if physical > DATA_HEADER_LENGTH {
+            file.read_exact_at(
+                &mut bytes[DATA_HEADER_LENGTH..],
+                offset + DATA_HEADER_LENGTH as u64,
+            )?;
+        }
+        let position = self.position;
+        self.position = next;
+        Ok(Some(StoredFrame {
+            position,
+            header,
+            bytes,
+        }))
+    }
+}
+
+pub(super) struct ActiveRecording {
+    stream: RecordingSpec,
+    position: i64,
+    base: i64,
+    file: File,
+}
+
+impl ActiveRecording {
+    pub(super) fn start(
+        directory: &Path,
+        id: RecordingId,
+        stream: RecordingSpec,
+        sync: SyncLevel,
+    ) -> Result<Self, StorageError> {
+        let position = stream.start_position;
+        let base = segment_base_position(
+            position,
+            position,
+            stream.term_length,
+            stream.segment_length,
+        )?;
+        let file = open_new(directory, id, base, stream.segment_length, sync)?;
+        Ok(Self {
+            stream,
+            position,
+            base,
+            file,
+        })
+    }
+
+    pub(super) fn position(&self) -> i64 {
+        self.position
+    }
+
+    pub(super) fn append(
+        &mut self,
+        directory: &Path,
+        id: RecordingId,
+        bytes: &[u8],
+        sync: SyncLevel,
+    ) -> Result<i64, StorageError> {
+        let first = FrameHeader::read(bytes)?;
+        let length = if first.kind == FrameKind::Padding {
+            validate_header(&self.stream, first, self.position, true)?;
+            let logical = first.aligned_length()?;
+            if bytes.len() != DATA_HEADER_LENGTH && bytes.len() != logical {
+                return Err(FrameError::InvalidLength.into());
+            }
+            logical
+        } else {
+            let mut remaining = bytes;
+            let mut position = self.position;
+            while !remaining.is_empty() {
+                let (header, frame, tail) = split_frame(remaining)?;
+                if header.kind != FrameKind::Data {
+                    return Err(FrameError::InvalidType.into());
+                }
+                validate_header(&self.stream, header, position, true)?;
+                position = advance(position, frame.len())?;
+                remaining = tail;
+            }
+            bytes.len()
+        };
+
+        let term_offset = self.position & (i64::from(self.stream.term_length) - 1);
+        if length as u64 > (i64::from(self.stream.term_length) - term_offset) as u64 {
+            return Err(FrameError::InvalidLength.into());
+        }
+        let next = advance(self.position, length)?;
+        let segment_end = self
+            .base
+            .checked_add(i64::from(self.stream.segment_length))
+            .ok_or(FrameError::Overflow)?;
+        if next > segment_end || next > self.stream.position_limit() {
+            return Err(FrameError::InvalidLength.into());
+        }
+        let offset = (self.position - self.base) as u64;
+        let physical = if first.kind == FrameKind::Padding {
+            &bytes[..DATA_HEADER_LENGTH]
+        } else {
+            bytes
+        };
+        self.file.write_all_at(physical, offset)?;
+        sync.sync(&self.file)?;
+
+        if next == segment_end {
+            let file = open_new(directory, id, next, self.stream.segment_length, sync)?;
+            self.file = file;
+            self.base = next;
+        }
+        self.position = next;
+        Ok(next)
+    }
+}
+
+fn segment_path(directory: &Path, id: RecordingId, base: i64) -> PathBuf {
+    directory.join(format!("{}-{base}.rec", id.0))
+}
+
+fn open_new(
+    directory: &Path,
+    id: RecordingId,
+    base: i64,
+    length: u32,
+    sync: SyncLevel,
+) -> io::Result<File> {
+    let path = segment_path(directory, id, base);
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.set_len(u64::from(length))?;
+    sync.sync(&file)?;
+    sync.sync_directory(directory)?;
+    Ok(file)
+}
+
+fn validate_header(
+    stream: &RecordingSpec,
+    frame: FrameHeader,
+    position: i64,
+    session_matches: bool,
+) -> Result<(), StorageError> {
+    let term_offset = position & (i64::from(stream.term_length) - 1);
+    let term_count = position / i64::from(stream.term_length);
+    let expected_term = stream.initial_term_id.wrapping_add(term_count as i32);
+    if i64::from(frame.term_offset) != term_offset || frame.term_id != expected_term {
+        return Err(FrameError::InvalidPosition.into());
+    }
+    if frame.stream_id != stream.stream_id
+        || (session_matches && frame.session_id != stream.session_id)
+    {
+        return Err(StorageError::InvalidRecording(
+            "frame stream identity does not match recording",
+        ));
+    }
+    if frame.kind == FrameKind::Data && frame.frame_length > stream.mtu_length as usize {
+        return Err(FrameError::InvalidLength.into());
+    }
+    if frame.kind == FrameKind::Padding && !frame.frame_length.is_multiple_of(FRAME_ALIGNMENT) {
+        return Err(FrameError::InvalidLength.into());
+    }
+    if frame.aligned_length()? as i64 > i64::from(stream.term_length) - term_offset {
+        return Err(FrameError::InvalidLength.into());
+    }
+    Ok(())
+}
+
+fn advance(position: i64, length: usize) -> Result<i64, FrameError> {
+    position
+        .checked_add(i64::try_from(length).map_err(|_| FrameError::Overflow)?)
+        .ok_or(FrameError::Overflow)
+}
+
+pub(super) fn index_segments(
+    directory: &Path,
+    recordings: &[RecordingDescriptor],
+) -> Result<BTreeMap<RecordingId, (i64, PathBuf)>, StorageError> {
+    let pending: BTreeSet<_> = recordings.iter().map(|descriptor| descriptor.id).collect();
+    let mut index: BTreeMap<RecordingId, (i64, PathBuf)> = BTreeMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, base)) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".rec"))
+            .and_then(|name| name.split_once('-'))
+        else {
+            continue;
+        };
+        let Ok(id) = id.parse::<i64>() else { continue };
+        let id = RecordingId(id);
+        if !pending.contains(&id) {
+            continue;
+        }
+        let path = entry.path();
+        let base = base
+            .parse::<i64>()
+            .map_err(|_| corrupt(&path, "invalid segment base"))?;
+        if base < 0 || !entry.file_type()?.is_file() {
+            return Err(corrupt(&path, "invalid segment entry"));
+        }
+        if index.get(&id).is_none_or(|&(old, _)| base > old) {
+            index.insert(id, (base, path));
+        }
+    }
+    Ok(index)
+}
+
+pub(super) fn recover(
+    recording: &RecordingDescriptor,
+    segment: Option<&(i64, PathBuf)>,
+) -> Result<i64, StorageError> {
+    let stream = &recording.stream;
+    let Some((base, path)) = segment else {
+        return Ok(stream.start_position);
+    };
+    let base = *base;
+    let first = segment_base_position(
+        stream.start_position,
+        stream.start_position,
+        stream.term_length,
+        stream.segment_length,
+    )?;
+    if base < first || (base - first) % i64::from(stream.segment_length) != 0 {
+        return Err(corrupt(path, "segment base disagrees with descriptor"));
+    }
+
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > u64::from(stream.segment_length) {
+        return Err(corrupt(path, "segment is longer than its descriptor"));
+    }
+    let mut offset = (stream.start_position - base).max(0) as u64;
+    let mut last = None;
+    let mut bytes = [0; DATA_HEADER_LENGTH];
+    while offset < size {
+        let remaining = size - offset;
+        if remaining < 4 {
+            break;
+        }
+        file.read_exact_at(&mut bytes[..4], offset)?;
+        let length = i32::from_le_bytes(bytes[..4].try_into().expect("frame length"));
+        if length <= 0 {
+            break;
+        }
+        if remaining < DATA_HEADER_LENGTH as u64 {
+            break;
+        }
+        file.read_exact_at(&mut bytes[4..], offset + 4)?;
+        let header = FrameHeader::read(&bytes)
+            .map_err(|_| corrupt(path, "invalid recording frame header"))?;
+        let position = advance(base, offset as usize)?;
+        validate_header(stream, header, position, false)
+            .map_err(|_| corrupt(path, "invalid recording frame geometry"))?;
+        let aligned = header.aligned_length()? as u64;
+        if aligned > remaining {
+            // A physical EOF makes the incomplete tail unambiguous.
+            break;
+        }
+        last = Some((header.kind, offset, aligned));
+        offset += aligned;
+    }
+    if let Some((FrameKind::Data, start, length)) = last
+        && start / RECOVERY_PAGE != (start + length - 1) / RECOVERY_PAGE
+        && !last_frame_has_data_after_page_boundary(&file, start, length)?
+    {
+        return Err(corrupt(
+            path,
+            "possibly torn page-straddling frame; verify offline",
+        ));
+    }
+    let position = advance(base, offset as usize)?.max(stream.start_position);
+    if position > stream.position_limit() {
+        return Err(corrupt(path, "recovered position exceeds the stream limit"));
+    }
+    Ok(position)
+}
+
+fn last_frame_has_data_after_page_boundary(
+    file: &File,
+    start: u64,
+    length: u64,
+) -> io::Result<bool> {
+    let end = start + length;
+    let mut offset = (start / RECOVERY_PAGE + 1) * RECOVERY_PAGE;
+    let mut page = [0; RECOVERY_PAGE as usize];
+    while offset < end {
+        let size = (end - offset).min(RECOVERY_PAGE) as usize;
+        file.read_exact_at(&mut page[..size], offset)?;
+        if page[..size].iter().all(|&byte| byte == 0) {
+            return Ok(false);
+        }
+        offset += size as u64;
+    }
+    Ok(true)
+}
