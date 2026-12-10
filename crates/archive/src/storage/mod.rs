@@ -4,6 +4,8 @@
 //! changes and can interleave writes to several recordings.
 
 mod catalog;
+mod history;
+mod inspection;
 mod mark;
 mod segment;
 
@@ -18,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aerolith_codec::frame::{FrameError, segment_base_position};
 
 use catalog::Catalog;
+pub use history::Verification;
+pub use inspection::ArchiveInspection;
 use mark::Mark;
 use segment::ActiveRecording;
 pub(crate) use segment::SegmentCursor;
@@ -104,6 +108,8 @@ pub enum StorageError {
     UnknownRecording(RecordingId),
     RecordingStopped(RecordingId),
     RecordingActive(RecordingId),
+    InvalidPosition(&'static str),
+    InvalidBoundary,
     BufferTooSmall { required: usize },
     Failed,
 }
@@ -124,6 +130,8 @@ impl fmt::Display for StorageError {
             Self::UnknownRecording(id) => write!(f, "unknown recording {}", id.0),
             Self::RecordingStopped(id) => write!(f, "recording {} has stopped", id.0),
             Self::RecordingActive(id) => write!(f, "recording {} is still active", id.0),
+            Self::InvalidPosition(reason) => write!(f, "invalid recording position: {reason}"),
+            Self::InvalidBoundary => f.write_str("position is not the start of a recorded frame"),
             Self::BufferTooSmall { required } => {
                 write!(f, "frame buffer requires {required} bytes")
             }
@@ -285,9 +293,14 @@ impl ArchiveStorage {
         let pending = catalog.pending_recordings()?;
         if !pending.is_empty() {
             let segments = segment::index_segments(&directory, &pending)?;
+            let mut recovered = Vec::with_capacity(pending.len());
             for recording in pending {
                 let stop = segment::recover(&recording, segments.get(&recording.id))?;
-                catalog.stop(recording.id, stop, epoch_ms()?)?;
+                recovered.push((recording.id, stop));
+            }
+            let timestamp = epoch_ms()?;
+            for (id, stop) in recovered {
+                catalog.stop(id, stop, timestamp)?;
             }
         }
         mark.signal_ready()?;
@@ -329,6 +342,7 @@ impl ArchiveStorage {
         recorded_position: i64,
         output: &'a mut [u8],
     ) -> Result<StoredFrame<'a>, StorageError> {
+        self.check_health()?;
         cursor.read_at(&self.directory, position, recorded_position, output)
     }
 

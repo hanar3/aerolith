@@ -235,7 +235,7 @@ impl ActiveRecording {
     }
 }
 
-fn segment_path(directory: &Path, id: RecordingId, base: i64) -> PathBuf {
+pub(super) fn segment_path(directory: &Path, id: RecordingId, base: i64) -> PathBuf {
     directory.join(format!("{}-{base}.rec", id.0))
 }
 
@@ -254,7 +254,7 @@ fn open_new(
     Ok(file)
 }
 
-fn validate_header(
+pub(super) fn validate_header(
     stream: &RecordingSpec,
     frame: FrameHeader,
     position: i64,
@@ -291,12 +291,14 @@ fn advance(position: i64, length: usize) -> Result<i64, FrameError> {
         .ok_or(FrameError::Overflow)
 }
 
+type SegmentIndex = BTreeMap<RecordingId, BTreeMap<i64, PathBuf>>;
+
 pub(super) fn index_segments(
     directory: &Path,
     recordings: &[RecordingDescriptor],
-) -> Result<BTreeMap<RecordingId, (i64, PathBuf)>, StorageError> {
+) -> Result<SegmentIndex, StorageError> {
     let pending: BTreeSet<_> = recordings.iter().map(|descriptor| descriptor.id).collect();
-    let mut index: BTreeMap<RecordingId, (i64, PathBuf)> = BTreeMap::new();
+    let mut index = SegmentIndex::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -319,8 +321,13 @@ pub(super) fn index_segments(
         if base < 0 || !entry.file_type()?.is_file() {
             return Err(corrupt(&path, "invalid segment entry"));
         }
-        if index.get(&id).is_none_or(|&(old, _)| base > old) {
-            index.insert(id, (base, path));
+        if index
+            .entry(id)
+            .or_default()
+            .insert(base, path.clone())
+            .is_some()
+        {
+            return Err(corrupt(&path, "duplicate segment base"));
         }
     }
     Ok(index)
@@ -328,22 +335,39 @@ pub(super) fn index_segments(
 
 pub(super) fn recover(
     recording: &RecordingDescriptor,
-    segment: Option<&(i64, PathBuf)>,
+    segments: Option<&BTreeMap<i64, PathBuf>>,
 ) -> Result<i64, StorageError> {
     let stream = &recording.stream;
-    let Some((base, path)) = segment else {
-        return Ok(stream.start_position);
-    };
-    let base = *base;
     let first = segment_base_position(
         stream.start_position,
         stream.start_position,
         stream.term_length,
         stream.segment_length,
     )?;
-    if base < first || (base - first) % i64::from(stream.segment_length) != 0 {
-        return Err(corrupt(path, "segment base disagrees with descriptor"));
-    }
+    let Some(segments) = segments else {
+        return Ok(stream.start_position);
+    };
+    // A detached prefix still has ordinary segment names. Only the visible
+    // range contributes to the recovered stop position.
+    let mut available = segments.range(first..).peekable();
+    let mut expected = first;
+    let Some((base, path)) = (loop {
+        let Some((&base, path)) = available.next() else {
+            break None;
+        };
+        if base != expected {
+            return Err(corrupt(path, "visible segments are not contiguous"));
+        }
+        if available.peek().is_none() {
+            break Some((base, path));
+        }
+        if fs::metadata(path)?.len() != u64::from(stream.segment_length) {
+            return Err(corrupt(path, "non-final segment has incorrect length"));
+        }
+        expected = advance(base, stream.segment_length as usize)?;
+    }) else {
+        return Ok(stream.start_position);
+    };
 
     let file = File::open(path)?;
     let size = file.metadata()?.len();

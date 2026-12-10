@@ -47,6 +47,20 @@ impl Mark {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
 
+        Self::check_owner(file, &path, created)
+    }
+
+    pub(super) fn inspect(directory: &Path) -> Result<Self, StorageError> {
+        let path = directory.join("archive-mark.dat");
+        let file = File::open(&path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Self::check_owner(file, &path, false),
+            Err(TryLockError::WouldBlock) => Err(StorageError::DirectoryBusy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn check_owner(file: File, path: &Path, created: bool) -> Result<Self, StorageError> {
         let metadata = file.metadata()?;
         let length = metadata.len();
         if !created
@@ -59,12 +73,12 @@ impl Mark {
         let mut error_buffer_length = ERROR_BUFFER_LENGTH as u64;
         if length != 0 {
             if length < HEADER_LENGTH as u64 {
-                return Err(corrupt(&path, "mark header is truncated"));
+                return Err(corrupt(path, "mark header is truncated"));
             }
             let mut bytes = [0; HEADER_LENGTH];
             file.read_exact_at(&mut bytes, 0)?;
             let header = aerolith_codec::Header::read(&bytes)
-                .map_err(|_| corrupt(&path, "invalid mark header"))?;
+                .map_err(|_| corrupt(path, "invalid mark header"))?;
             if header.schema_id != MARK_SCHEMA_ID
                 || header.template_id != 200
                 || header.version != 2
@@ -73,7 +87,7 @@ impl Mark {
             }
             let (message, _) =
                 Message::decode_body(header, &bytes[aerolith_codec::HEADER_LENGTH..])
-                    .map_err(|_| corrupt(&path, "invalid mark body"))?;
+                    .map_err(|_| corrupt(path, "invalid mark body"))?;
             let version = message.fixed(0).expect("mark version");
             if version != 0
                 && (version >> 16 != i64::from(VERSION >> 16) || version > i64::from(VERSION))

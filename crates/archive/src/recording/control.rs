@@ -18,6 +18,9 @@ use super::listing::{
 };
 
 use super::Authentication;
+use super::management::{
+    ATTACH, DELETE_DETACHED, DETACH, PURGE_RECORDING, PURGE_SEGMENTS, TRUNCATE,
+};
 use super::security::SessionAuth;
 
 const CONTROL_RESPONSE: u16 = 1;
@@ -219,6 +222,15 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             STOP_ALL_REPLAYS => {
                 self.stop_all_replays(RecordingId(scalar(2)))?;
                 self.reply(session, correlation, NULL, 0, "");
+            }
+            TRUNCATE | DETACH | DELETE_DETACHED | PURGE_SEGMENTS | ATTACH | PURGE_RECORDING => {
+                self.edit_history(
+                    session,
+                    correlation,
+                    template,
+                    RecordingId(scalar(2)),
+                    scalar(3),
+                )?;
             }
             START_POSITION | RECORDING_POSITION | STOP_POSITION | MAX_RECORDED_POSITION => {
                 let id = RecordingId(scalar(2));
@@ -545,6 +557,18 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 &[],
             )
             .expect("fixed recording signal"),
+        );
+    }
+
+    pub(super) fn delete_signal(&mut self, session: i64, correlation: i64, id: RecordingId) {
+        self.enqueue(
+            session,
+            encode_control(
+                RECORDING_SIGNAL,
+                &[session, correlation, id.0, NULL, NULL, 6],
+                &[],
+            )
+            .expect("fixed DELETE signal"),
         );
     }
 

@@ -1,6 +1,6 @@
 //! Aeron major-3 catalog framing. The index retains offsets, not descriptor strings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ const DEFAULT_ALIGNMENT: u64 = 64;
 const MAX_ENTRY_BYTES: u64 = 1024 * 1024;
 const RECORDING_TEMPLATE: u16 = 22;
 const VALID: i32 = 1;
+const DELETED: i32 = 2;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -29,6 +30,7 @@ pub(super) struct Catalog {
     file: File,
     path: PathBuf,
     index: BTreeMap<RecordingId, Entry>,
+    deleted: BTreeSet<RecordingId>,
     next_id: i64,
     end: u64,
     capacity: u64,
@@ -65,11 +67,26 @@ impl Catalog {
             config.catalog_sync.sync_directory(directory)?;
         }
 
+        Self::read_catalog(path, file, config.max_catalog_bytes, config.catalog_sync)
+    }
+
+    pub(super) fn inspect(directory: &Path) -> Result<Self, StorageError> {
+        let path = directory.join("archive.catalog");
+        let file = File::open(&path)?;
+        Self::read_catalog(path, file, super::UPSTREAM_CATALOG_LIMIT, SyncLevel::None)
+    }
+
+    fn read_catalog(
+        path: PathBuf,
+        file: File,
+        max_bytes: u64,
+        sync: SyncLevel,
+    ) -> Result<Self, StorageError> {
         let capacity = file.metadata()?.len();
         if capacity < HEADER_BYTES {
             return Err(corrupt(&path, "catalog header is truncated"));
         }
-        if capacity > config.max_catalog_bytes {
+        if capacity > max_bytes {
             return Err(StorageError::CatalogFull);
         }
         let mut header = [0; HEADER_BYTES as usize];
@@ -97,12 +114,13 @@ impl Catalog {
             file,
             path,
             index: BTreeMap::new(),
+            deleted: BTreeSet::new(),
             next_id,
             end: HEADER_BYTES,
             capacity,
-            max_bytes: config.max_catalog_bytes,
+            max_bytes,
             alignment,
-            sync: config.catalog_sync,
+            sync,
         };
         catalog.scan()?;
         Ok(catalog)
@@ -150,7 +168,10 @@ impl Catalog {
                     self.read(entry)?;
                     self.index.insert(RecordingId(id), entry);
                 }
-                0 | 2 => {}
+                DELETED => {
+                    self.deleted.insert(RecordingId(id));
+                }
+                0 => {}
                 _ => return Err(corrupt(&self.path, "unknown descriptor state")),
             }
             previous = id;
@@ -285,6 +306,50 @@ impl Catalog {
         )?;
         self.sync.sync(&self.file)?;
         Ok(())
+    }
+
+    pub(super) fn set_start(&self, id: RecordingId, position: i64) -> Result<(), StorageError> {
+        self.set_position(id, 5, position)
+    }
+
+    pub(super) fn set_stop(&self, id: RecordingId, position: i64) -> Result<(), StorageError> {
+        self.set_position(id, 6, position)
+    }
+
+    fn set_position(
+        &self,
+        id: RecordingId,
+        index: usize,
+        position: i64,
+    ) -> Result<(), StorageError> {
+        let entry = self
+            .index
+            .get(&id)
+            .ok_or(StorageError::UnknownRecording(id))?;
+        let field = &descriptor_layout().fixed[index];
+        self.file.write_all_at(
+            &position.to_le_bytes(),
+            entry.offset + ENTRY_HEADER_BYTES + field.offset as u64,
+        )?;
+        self.sync.sync(&self.file)?;
+        Ok(())
+    }
+
+    pub(super) fn tombstone(&mut self, id: RecordingId) -> Result<(), StorageError> {
+        let entry = self
+            .index
+            .get(&id)
+            .ok_or(StorageError::UnknownRecording(id))?;
+        self.file
+            .write_all_at(&DELETED.to_le_bytes(), entry.offset + 4)?;
+        self.sync.sync(&self.file)?;
+        self.index.remove(&id);
+        self.deleted.insert(id);
+        Ok(())
+    }
+
+    pub(super) fn is_deleted(&self, id: RecordingId) -> bool {
+        self.deleted.contains(&id)
     }
 
     pub(super) fn contains(&self, id: RecordingId) -> bool {

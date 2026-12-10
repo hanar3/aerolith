@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--rust", type=Path, required=True)
     parser.add_argument("--jdk", type=Path, required=True)
+    parser.add_argument("--archive-tool", type=Path)
     args = parser.parse_args()
     source = Path(__file__).with_name("StorageHandoff.java")
     with tempfile.TemporaryDirectory(prefix="aerolith-storage-") as work:
@@ -87,14 +88,19 @@ def main():
             finally:
                 holder.kill()
                 holder.wait(timeout=10)
+        recover = [args.archive_tool, "recover", crash] if args.archive_tool else [args.rust, "read", crash, "0", "rust"]
         deadline = time.monotonic() + 12
         while True:
-            reopened = subprocess.run([args.rust, "read", crash, "0", "rust"], capture_output=True, text=True, timeout=10)
+            reopened = subprocess.run(recover, capture_output=True, text=True, timeout=10)
             if reopened.returncode == 0:
                 break
             if "DirectoryBusy" not in reopened.stderr or time.monotonic() >= deadline:
                 raise RuntimeError(f"Rust process-kill recovery failed: {reopened.stderr}")
             time.sleep(0.05)
+        if args.archive_tool:
+            verified = subprocess.check_output([args.archive_tool, "verify", crash, "0"], text=True, timeout=10)
+            if verified.strip() != "1 frames through position 64":
+                raise RuntimeError(f"offline recovery produced unexpected verification: {verified}")
         run(java("replay", crash, 0))
         print("Java rejected the active Rust mark. Rust recovered the recording after process kill.", flush=True)
 

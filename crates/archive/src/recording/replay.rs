@@ -375,6 +375,14 @@ impl<T: RecordingTransport> RecordingArchive<T> {
 }
 
 impl Replay {
+    pub(super) fn covers(&self, id: RecordingId) -> bool {
+        self.id == id
+    }
+
+    pub(super) fn before(&self, id: RecordingId, position: i64) -> bool {
+        self.covers(id) && self.position < position
+    }
+
     fn step(
         &mut self,
         transport: &mut impl ReplayTransport,

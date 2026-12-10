@@ -63,6 +63,27 @@ pub enum Request<'a> {
         stream: i32,
         counter: Option<i32>,
     },
+    Truncate {
+        id: RecordingId,
+        position: i64,
+    },
+    DetachSegments {
+        id: RecordingId,
+        position: i64,
+    },
+    DeleteDetachedSegments {
+        id: RecordingId,
+    },
+    PurgeSegments {
+        id: RecordingId,
+        position: i64,
+    },
+    AttachSegments {
+        id: RecordingId,
+    },
+    PurgeRecording {
+        id: RecordingId,
+    },
     StopReplay {
         replay: i64,
     },
@@ -224,6 +245,18 @@ impl Request<'_> {
                     )
                 }
             }
+            Self::Truncate { id, position } => {
+                command(13, &[session, correlation, id.0, position], &[])
+            }
+            Self::DetachSegments { id, position } => {
+                command(53, &[session, correlation, id.0, position], &[])
+            }
+            Self::DeleteDetachedSegments { id } => command(54, &[session, correlation, id.0], &[]),
+            Self::PurgeSegments { id, position } => {
+                command(55, &[session, correlation, id.0, position], &[])
+            }
+            Self::AttachSegments { id } => command(56, &[session, correlation, id.0], &[]),
+            Self::PurgeRecording { id } => command(104, &[session, correlation, id.0], &[]),
             Self::StopReplay { replay } => command(7, &[session, correlation, replay], &[]),
             Self::StopAllReplays { recording } => command(
                 19,

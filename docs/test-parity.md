@@ -57,6 +57,15 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ControlSessionTest` response deadline and slot cleanup | `stalled_response_expires_and_releases_the_only_control_slot` | Deterministic transport forces response backpressure and verifies that a subsequent connection acquires the sole slot. |
 | `AsyncAeronArchiveTest` connect and command flow | `client_check.rs` | Partial. The Rust client uses polling with both services and verifies correlation, busy handling, descriptor and subscription listings, close, and finite replay. |
 
+## M6 storage management evidence
+
+| Upstream behavior | Rust or interoperability test | Status and differences |
+| --- | --- | --- |
+| `ArchiveTruncateRecordingTest` truncation range and header boundaries | `HistoryInterop`, `history_edits_preserve_sparse_start_and_clear_the_truncated_tail` | Partial scenario mapping. Range and interior errors have their respective codes. Rust validates before committing the stop. Exact data replay and correlated DELETE pass. |
+| `ManageRecordingHistoryTest.shouldDetachThenAttachWhenStartNotSegmentAligned` | `history_interop.py` and `a_bad_detached_file_does_not_publish_a_new_start` | Java and Rust mutually attach a sparse detached prefix. A corrupt prefix leaves the visible start unchanged. Gap and active-replay cases are covered in Rust and Java fixtures. |
+| `DeleteSegmentsSessionTest` physical removal and catalog state | `history_interop.py`, `retry_finishes_tail_cleanup_after_the_smaller_stop_was_committed`, and `purge_retries_unlinked_files_after_the_tombstone_was_committed` | Partial. Cleanup is synchronous and emits DELETE after I/O. Direct Rust retries at the persisted stop and deleted state pass after simulated interruptions. |
+| `CatalogTest` restart and `ArchiveToolTests` inspection | `recovery_refuses_to_publish_a_stop_across_a_missing_segment`, `read_only_inspection_holds_a_shared_mark_and_detects_corruption` | Structural frame and geometry checks pass. Checksum and repair coverage remains open. |
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.

@@ -293,3 +293,211 @@ fn preserves_reserved_ids_and_grows_catalog_for_variable_descriptors() {
     );
     archive.close().unwrap();
 }
+
+fn history_fixture(archive: &mut ArchiveStorage) -> RecordingId {
+    let id = archive.start_recording(stream(65_472)).unwrap();
+    for position in [65_472, 65_536, 65_600] {
+        archive.append(id, &frame(position, 1, 36)).unwrap();
+    }
+    assert_eq!(archive.stop_recording(id).unwrap(), 65_664);
+    id
+}
+
+#[test]
+fn history_edits_preserve_sparse_start_and_clear_the_truncated_tail() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = history_fixture(&mut archive);
+    assert!(matches!(
+        archive.truncate_recording(id, 65_568),
+        Err(StorageError::InvalidBoundary)
+    ));
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 3);
+
+    let first = directory.path().join("0-0.rec");
+    archive.detach_segments(id, 65_536).unwrap();
+    assert!(first.is_file());
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 2);
+    assert_eq!(archive.attach_segments(id).unwrap(), 1);
+    assert_eq!(
+        archive
+            .recording(id)
+            .unwrap()
+            .unwrap()
+            .stream
+            .start_position,
+        65_472
+    );
+
+    assert_eq!(archive.truncate_recording(id, 65_600).unwrap(), 0);
+    assert_eq!(archive.truncate_recording(id, 65_600).unwrap(), 0);
+    let tail = fs::read(directory.path().join("0-65536.rec")).unwrap();
+    assert_eq!(tail.len(), 65_536);
+    assert_eq!(&tail[32..36], b"data");
+    assert!(tail[64..].iter().all(|&byte| byte == 0));
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 2);
+
+    assert_eq!(archive.purge_segments(id, 65_536).unwrap(), 1);
+    assert!(!first.exists());
+    assert_eq!(archive.attach_segments(id).unwrap(), 0);
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 1);
+    assert_eq!(archive.purge_recording(id).unwrap(), 1);
+    assert!(archive.reader(id).is_err());
+    archive.close().unwrap();
+
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    assert_eq!(archive.purge_recording(id).unwrap(), 0);
+    assert!(archive.recording(id).unwrap().is_none());
+    assert_eq!(archive.start_recording(stream(0)).unwrap(), RecordingId(1));
+    archive.close().unwrap();
+}
+
+#[test]
+fn read_only_inspection_holds_a_shared_mark_and_detects_corruption() {
+    use aerolith_archive::storage::ArchiveInspection;
+
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = history_fixture(&mut archive);
+    assert!(matches!(
+        ArchiveInspection::open(directory.path()),
+        Err(StorageError::DirectoryBusy)
+    ));
+    archive.close().unwrap();
+
+    let mark = directory.path().join("archive-mark.dat");
+    let before = fs::read(&mark).unwrap();
+    let inspector = ArchiveInspection::open(directory.path()).unwrap();
+    assert_eq!(inspector.recordings().count(), 1);
+    assert_eq!(
+        inspector.verify_recording(id).unwrap().stop_position,
+        65_664
+    );
+    assert!(matches!(
+        ArchiveStorage::open(directory.path(), StorageConfig::default()),
+        Err(StorageError::DirectoryBusy)
+    ));
+    drop(inspector);
+    assert_eq!(fs::read(&mark).unwrap(), before);
+
+    OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("0-65536.rec"))
+        .unwrap()
+        .write_all_at(&99i32.to_le_bytes(), 16)
+        .unwrap();
+    let inspector = ArchiveInspection::open(directory.path()).unwrap();
+    assert!(inspector.verify_recording(id).is_err());
+}
+
+#[test]
+fn a_bad_detached_file_does_not_publish_a_new_start() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = history_fixture(&mut archive);
+    archive.detach_segments(id, 65_536).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("0-0.rec"))
+        .unwrap()
+        .write_all_at(&999i32.to_le_bytes(), 65_472 + 16)
+        .unwrap();
+    assert!(matches!(
+        archive.attach_segments(id),
+        Err(StorageError::Corrupt { .. })
+    ));
+    assert_eq!(
+        archive
+            .recording(id)
+            .unwrap()
+            .unwrap()
+            .stream
+            .start_position,
+        65_536
+    );
+    assert_eq!(archive.delete_detached_segments(id).unwrap(), 1);
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 2);
+    archive.close().unwrap();
+}
+
+#[test]
+fn retry_finishes_tail_cleanup_after_the_smaller_stop_was_committed() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = history_fixture(&mut archive);
+    archive.close().unwrap();
+
+    // Simulate interruption just after the catalog write and before erasing
+    // the suffix of the final segment. The first entry starts at offset 32.
+    OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("archive.catalog"))
+        .unwrap()
+        .write_all_at(&65_600i64.to_le_bytes(), 32 + 32 + 48)
+        .unwrap();
+    let tail_path = directory.path().join("0-65536.rec");
+    assert_eq!(&fs::read(&tail_path).unwrap()[96..100], b"data");
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    assert_eq!(archive.verify_recording(id).unwrap().frames, 2);
+    assert_eq!(archive.truncate_recording(id, 65_600).unwrap(), 0);
+    assert!(
+        fs::read(&tail_path).unwrap()[64..]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    archive.close().unwrap();
+}
+
+#[test]
+fn recovery_refuses_to_publish_a_stop_across_a_missing_segment() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = archive.start_recording(stream(65_472)).unwrap();
+    archive.append(id, &frame(65_472, 1, 36)).unwrap();
+    archive.append(id, &frame(65_536, 1, 36)).unwrap();
+    drop(archive);
+    fs::remove_file(directory.path().join("0-0.rec")).unwrap();
+    assert!(matches!(
+        ArchiveStorage::open(directory.path(), StorageConfig::default()),
+        Err(StorageError::Corrupt {
+            reason: "visible segments are not contiguous",
+            ..
+        })
+    ));
+    let inspector = aerolith_archive::storage::ArchiveInspection::open(directory.path()).unwrap();
+    assert_eq!(
+        inspector
+            .recordings()
+            .next()
+            .unwrap()
+            .unwrap()
+            .stop_position,
+        None
+    );
+}
+
+#[test]
+fn purge_retries_unlinked_files_after_the_tombstone_was_committed() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = history_fixture(&mut archive);
+    archive.close().unwrap();
+
+    // Simulate a committed DELETED state with two files left on disk.
+    OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("archive.catalog"))
+        .unwrap()
+        .write_all_at(&2i32.to_le_bytes(), 32 + 4)
+        .unwrap();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    assert!(archive.recording(id).unwrap().is_none());
+    assert!(matches!(
+        archive.reader(id),
+        Err(StorageError::UnknownRecording(_))
+    ));
+    assert_eq!(archive.purge_recording(id).unwrap(), 2);
+    assert_eq!(archive.purge_recording(id).unwrap(), 0);
+    assert!(!directory.path().join("0-65536.rec").exists());
+    archive.close().unwrap();
+}

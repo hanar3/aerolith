@@ -2,6 +2,7 @@
 
 pub(crate) mod control;
 mod listing;
+mod management;
 mod replay;
 mod security;
 

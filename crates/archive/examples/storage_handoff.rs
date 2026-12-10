@@ -58,6 +58,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(reader.position(), 64);
             assert!(reader.next(&mut buffer)?.is_none());
         }
+        "history-edit" => {
+            let operation = args.next().ok_or("missing operation")?;
+            let id = RecordingId(args.next().ok_or("missing recording ID")?.parse()?);
+            match operation.as_str() {
+                "detach" => {
+                    let position = args.next().ok_or("missing position")?.parse()?;
+                    archive.detach_segments(id, position)?;
+                }
+                "attach" => println!("{}", archive.attach_segments(id)?),
+                "purge" => println!("{}", archive.purge_recording(id)?),
+                _ => return Err("unknown history operation".into()),
+            }
+        }
         _ => return Err("unknown action".into()),
     }
 

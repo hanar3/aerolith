@@ -262,3 +262,51 @@ subscriptions, control-session counters, longer and older-peer qualification,
 and Rust-client response-mode replay remain open. Channel updates require a catalog
 rewrite and are tracked with M6. See the [feature matrix](feature-parity.md) and
 [test mappings](test-parity.md).
+
+## M6 storage management verification
+
+The initial M6 slice keeps the modern checksum-free Aeron catalog and segment
+layouts. The pinned Java Archive and Aerolith opened the same directory on ARM64
+macOS. Each restored a sparse prefix the other detached. After Rust truncated
+the stopped recording, Java replayed both retained frames with the original
+payload, reserved value and positions. Java deleted the detached prefix and
+opened the archive again after Rust purged the remaining recording. The Java
+client also verified rejection of a purge with a pending replay, rejection of
+a detach across its cursor, truncation error codes and the correlated DELETE
+signal from the Rust service.
+
+Truncate, detach, attach, delete-detached, prefix purge and whole-recording
+purge are available through the Rust storage API and Archive control protocol.
+Storage operations are synchronous and can block the service duty cycle.
+Truncate leaves the stop timestamp intact. Detach retains the ordinary
+`<recordingId>-<segmentBasePosition>.rec` names. The catalog publishes the
+new visible range before bytes are discarded. Retrying truncate at its new stop
+or whole-recording purge can complete interrupted physical cleanup. An
+interrupted prefix purge can leave older files detached. Review those files
+before explicitly deleting detached history, since it may include earlier
+detaches.
+
+The offline tool provides read-only `list` and `verify` for a quiescent
+directory. `verify` checks each frame in the committed visible range of a
+stopped recording. The explicit `recover` command claims the directory
+and finalizes unfinished recordings when the physical tail is unambiguous.
+The process-kill fixture recovers with this command, verifies the final frame
+offline, and replays it with Java. A gap between visible segments or a suspected torn page-straddling frame
+requires offline investigation. Coordinate Java startup externally while using
+the tool.
+
+```sh
+cargo build -p aerolith-archive --bin aerolith-archive-tool --example storage_handoff --locked
+target/debug/aerolith-archive-tool list /path/to/archive
+target/debug/aerolith-archive-tool verify /path/to/archive 0
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/history_interop.py \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --native tools/native-recording/target/debug/aerolith-native-recording \
+  --storage target/debug/examples/storage_handoff --tool target/debug/aerolith-archive-tool
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/storage_handoff.py   --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar   --rust target/debug/examples/storage_handoff --archive-tool target/debug/aerolith-archive-tool
+```
+
+Cross-recording migration requires recoverable ordering across two catalog
+ranges and the physical file moves. Legacy format upgrades, checksum-aware
+repair, channel changes and recording extension also remain open. No
+custom persistent format was introduced. [Pinned ArchiveConductor](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveConductor.java) · [Pinned Catalog](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/Catalog.java)

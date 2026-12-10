@@ -4,6 +4,7 @@ import io.aeron.archive.Archive;
 import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.codecs.SourceLocation;
+import java.nio.file.Files;
 import io.aeron.archive.status.RecordingPos;
 import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
@@ -63,6 +64,24 @@ class StorageHandoff {
             switch (action) {
                 case "record" -> record(aeron, client, id);
                 case "replay" -> replay(client, id);
+                case "history-record" -> historyRecord(aeron, client);
+                case "history-detach" -> {
+                    client.detachSegments(id, 65536);
+                    ensure(client.getStartPosition(id) == 65536, "detached start");
+                }
+                case "history-attach-and-replay" -> {
+                    ensure(client.attachSegments(id) == 1, "restored segment");
+                    historyReplay(client, id, 65472, 65600);
+                }
+                case "history-delete-prefix" -> {
+                    client.detachSegments(id, 65536);
+                    ensure(client.deleteDetachedSegments(id) == 1, "deleted prefix count");
+                    await("physical deletion", () -> !Files.exists(directory.toPath().resolve(id + "-0.rec")));
+                    historyReplay(client, id, 65536, 65600);
+                }
+                case "history-absent" -> ensure(client.listRecording(id,
+                    (s, c, r, ts, tt, start, stop, term, segment, size, mtu, session, stream, stripped, original, source) ->
+                        { throw new IllegalStateException("purged recording is still listed"); }) == 0, "purged descriptor");
                 case "record-and-hold" -> {
                     record(aeron, client, id);
                     System.out.println("READY");
@@ -111,6 +130,48 @@ class StorageHandoff {
             await("recording position", () -> archive.getRecordingPosition(id) == 64);
             archive.stopRecording(subscription);
             await("stopped descriptor", () -> archive.getStopPosition(id) == 64);
+        }
+    }
+
+    private static void historyRecord(Aeron aeron, AeronArchive archive) {
+        String channel = new ChannelUriStringBuilder().media("ipc").mtu(1024)
+            .initialPosition(65472, 15, 65536).build();
+        long subscription = archive.startRecording(channel, STREAM, SourceLocation.LOCAL);
+        try (var publication = aeron.addExclusivePublication(channel, STREAM)) {
+            int[] counter = {-1};
+            await("history counter", () -> {
+                counter[0] = RecordingPos.findCounterIdBySession(
+                    aeron.countersReader(), publication.sessionId(), archive.archiveId());
+                return counter[0] >= 0;
+            });
+            long recording = RecordingPos.getRecordingId(aeron.countersReader(), counter[0]);
+            ensure(recording == 0, "history fixture ID");
+            var bytes = new UnsafeBuffer(JAVA);
+            for (long end : new long[]{65536, 65600, 65664}) {
+                await("history offer", () -> publication.offer(bytes, 0, bytes.capacity(),
+                    (buffer, offset, length) -> 777) == end);
+            }
+            await("history recorded position", () -> archive.getRecordingPosition(recording) == 65664);
+            archive.stopRecording(subscription);
+            ensure(archive.getStopPosition(recording) == 65664, "history stop");
+        }
+    }
+
+    private static void historyReplay(AeronArchive archive, long id, long start, long stop) {
+        ensure(archive.getStartPosition(id) == start && archive.getStopPosition(id) == stop,
+            "history replay bounds");
+        try (var subscription = archive.replay(id, -1, AeronArchive.REPLAY_ALL_AND_STOP, "aeron:ipc", STREAM + 1)) {
+            long[] position = {start};
+            await("history replay", () -> {
+                subscription.poll((buffer, offset, length, header) -> {
+                    var bytes = new byte[length];
+                    buffer.getBytes(offset, bytes);
+                    position[0] += 64;
+                    ensure(header.position() == position[0], "history replay position");
+                    ensure(Arrays.equals(bytes, JAVA) && header.reservedValue() == 777, "history replay data");
+                }, 8);
+                return position[0] == stop;
+            });
         }
     }
 

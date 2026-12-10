@@ -6,6 +6,15 @@ M4 adds raw replay through the same experimental dependency with no new unsafe b
 
 M5 bounds control messages and the per-session response and token counts. It binds replay tokens to a recording and authenticated control session and checks expiry before using a different request image. The experimental adapter checks channel size before passing a URI to the candidate's 512-byte driver command buffer. Applications supply authentication and authorization policy through owner-thread callbacks. Choose a policy appropriate to the trust boundary. The default admits peers with access to the configured control channel.
 
+M6 narrows the catalog range before erasing bytes and validates a detached
+prefix before making it visible. A crash after the narrower range is written can
+leave hidden files or bytes. Repeating truncate at its committed stop or
+reissuing whole-recording purge finishes cleanup. Restart refuses to infer data
+across a missing visible segment. Offline inspection opens the catalog and mark
+read-only and holds a shared Rust lock while checking the Java heartbeat.
+Coordinate Java startup externally during inspection and recovery. Filesystem
+power-loss behavior remains unqualified.
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |
