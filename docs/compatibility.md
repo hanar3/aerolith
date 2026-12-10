@@ -371,8 +371,40 @@ last accepted block boundary. The subscriber delivers raw aligned Aeron
 blocks. The caller assembles fragmented messages and saves durable cursors.
 
 M7 covers the paths above. Shared tagged followers, independent authenticated
-replication, multi-host and C-driver permutations of the new paths, and
-replication of checksummed directories remain unqualified. Persistent
+replication, broad multi-host coverage and replication of checksummed directories remain unqualified. Persistent
 delivery from an unspecified live position, Java/C-equivalent listeners
 and counters, and fixed live-port reuse after a publication restart remain
 outside the verified scope. [Pinned ReplicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplicationSession.java) · [Pinned ReplayMerge](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java) · [Pinned PersistentSubscription](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/PersistentSubscription.java)
+
+## M8 platform and network matrix
+
+All 39 locked workspace tests passed with Rust 1.92 on Linux x86_64 and
+ARM64. The x86_64 run used Docker emulation on an ARM64 host. The Linux
+x86_64 and macOS ARM64 native adapters passed the M7 replication and
+subscription fixtures with both pinned Media Drivers. The Linux ARM64 native
+adapter passed the same fixtures with the Java Media Driver. On macOS, Java and
+C client fixtures also passed against the Rust service with both drivers.
+
+Stopped, bounded and resumed Java-to-Rust replication also passed across a Docker
+bridge with separate Linux x86_64 network namespaces, Media Drivers and
+archive directories. UDP carried the source request, the source response and
+the replication stream. Continuation reused the same destination recording ID. A Java client on the destination checked lifecycle
+signals, exact start and stop positions, payloads, and reserved values through
+local replay. This covers separate network endpoints on one physical host.
+Separate physical machines, other Aeron versions, and live recovery across
+hosts remain unqualified.
+
+```sh
+docker run --rm --platform linux/amd64 -v "$PWD:/workspace:ro" -w /workspace \
+  rust:1.92-bookworm cargo test --locked --workspace --target-dir /tmp/aerolith-target
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/replication_network.py \
+  --platform linux/amd64 --image eclipse-temurin:25-jdk \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --native /path/to/linux/aerolith-native-recording
+```
+
+Build the isolated native adapter on Linux with the pinned client package and
+Python supporting the tar data filter. Use a binary matching the container platform.
+For local interoperability, `replication_interop.py` accepts
+`--c-driver /path/to/aeronmd` to select the pinned C driver in both Archive
+directions. Both driver variants use the Java Archive as the reference server.

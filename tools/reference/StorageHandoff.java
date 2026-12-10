@@ -34,10 +34,11 @@ class StorageHandoff {
         int controlStream = Integer.getInteger("aerolith.fixture.control.stream", 10);
         String remoteControl = System.getProperty("aerolith.fixture.control.remote");
         int errorBufferLength = Integer.parseInt(args[4]);
-        try (var driver = MediaDriver.launch(new MediaDriver.Context()
+        try (var driver = Boolean.getBoolean("aerolith.fixture.external.driver") ? null :
+                 MediaDriver.launch(new MediaDriver.Context()
                  .aeronDirectoryName(args[2]).threadingMode(ThreadingMode.SHARED));
              var archive = Archive.launch(new Archive.Context()
-                 .aeronDirectoryName(driver.aeronDirectoryName())
+                 .aeronDirectoryName(args[2])
                  .archiveDir(directory)
                  .controlChannelEnabled(remoteControl != null)
                  .controlChannel(remoteControl == null ? "aeron:udp?endpoint=127.0.0.1:0" : remoteControl)
@@ -51,7 +52,7 @@ class StorageHandoff {
                  .segmentFileLength(65536)
                  .authenticatorSupplier(useChallenge ? ReferenceAuthenticator::new : DefaultAuthenticatorSupplier.INSTANCE)
                  .errorBufferLength(errorBufferLength));
-             var aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
+             var aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(args[2]));
              var client = AeronArchive.connect(new AeronArchive.Context()
                  .aeron(aeron)
                  .controlRequestChannel("aeron:ipc")

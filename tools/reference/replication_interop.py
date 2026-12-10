@@ -2,6 +2,7 @@
 """Verify M7 replication and subscription paths against pinned Java Aeron."""
 
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import select
@@ -35,9 +36,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("jdk", "jar", "native"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--c-driver", type=Path, help="Run both Archive directions on this pinned C Media Driver")
     args = parser.parse_args()
     sources = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory(prefix="aerolith-replication-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="aerolith-replication-") as temporary, ExitStack() as drivers:
         root = Path(temporary)
         subprocess.run([args.jdk / "bin/javac", "-cp", args.jar, "-d", root,
                         sources / "StorageHandoff.java", sources / "ReplicationInterop.java"],
@@ -47,7 +49,12 @@ def main():
         src = root / "source"
         driver_dir = root / "java-source-driver"
         remote_control = loopback_channel()
-        fixture = java + ["-Daerolith.fixture.control.stream=11",
+        if args.c_driver:
+            driver = drivers.enter_context(process([args.c_driver], env=dict(os.environ, AERON_DIR=str(driver_dir))))
+            if not wait_ready(driver, driver_dir / "cnc.dat"):
+                raise RuntimeError("C Media Driver did not become ready")
+        external = ["-Daerolith.fixture.external.driver=true"] if args.c_driver else []
+        fixture = java + external + ["-Daerolith.fixture.control.stream=11",
                           f"-Daerolith.fixture.control.remote={remote_control}", "StorageHandoff",
                           "history-record-and-hold", src, driver_dir, "0", "1048576"]
         with process(fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as source:
@@ -66,7 +73,8 @@ def main():
               "and live loss, catch-up and rejoin passed.", flush=True)
 
         driver_dir = root / "rust-source-driver"
-        with process(java + [f"-Daeron.dir={driver_dir}", "io.aeron.driver.MediaDriver"]) as driver:
+        command = [args.c_driver] if args.c_driver else java + [f"-Daeron.dir={driver_dir}", "io.aeron.driver.MediaDriver"]
+        with process(command, env=dict(os.environ, AERON_DIR=str(driver_dir))) as driver:
             if not wait_ready(driver, driver_dir / "cnc.dat"):
                 raise RuntimeError("Media Driver did not become ready")
             with process([args.native, driver_dir, src], stdin=subprocess.PIPE, stdout=subprocess.PIPE,

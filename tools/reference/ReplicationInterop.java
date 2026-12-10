@@ -27,6 +27,7 @@ class ReplicationInterop {
 
     public static void main(String[] args) throws Exception {
         boolean javaDestination = args[2].equals("java");
+        boolean remoteSource = args[2].equals("remote");
         String driver = args[0];
         String replayChannel = args[1];
         try (Archive ignored = javaDestination ? javaArchive(driver, args[3], replayChannel) : null;
@@ -42,21 +43,24 @@ class ReplicationInterop {
                      })
                      .recordingSignalConsumer((session, correlation, recording, subscription, position, signal) ->
                          signals.add(new Signal(correlation, recording, subscription, position, signal))))) {
-                String source = "aeron:ipc";
+                String source = remoteSource ? args[3] : "aeron:ipc";
+                String sourceResponse = remoteSource ? args[4] : "";
                 long full = destination.replicate(0, SOURCE_STREAM, source,
-                    new ReplicationParams().replicationChannel(javaDestination ? replayChannel : "aeron:ipc"));
+                    new ReplicationParams().replicationChannel(javaDestination || remoteSource ? replayChannel : "aeron:ipc")
+                        .srcResponseChannel(sourceResponse));
                 long recording = completed(destination, signals, full, true);
                 assertRecording(destination, recording, 65664);
                 if (!javaDestination) {
                     long bounded = destination.replicate(0, SOURCE_STREAM, source,
-                        new ReplicationParams().replicationChannel(replayChannel).stopPosition(65600));
+                        new ReplicationParams().replicationChannel(replayChannel).stopPosition(65600).srcResponseChannel(sourceResponse));
                     long partial = completed(destination, signals, bounded, false);
                     ensure(partial != recording, "bounded replication target ID");
                     assertRecording(destination, partial, 65600);
                     long resumed = destination.replicate(0, SOURCE_STREAM, source,
-                        new ReplicationParams().replicationChannel(replayChannel).dstRecordingId(partial));
+                        new ReplicationParams().replicationChannel(replayChannel).dstRecordingId(partial).srcResponseChannel(sourceResponse));
                     ensure(completed(destination, signals, resumed, true) == partial, "resumed target ID");
                     assertRecording(destination, partial, 65664);
+                    if (remoteSource) return;
                     long interior = destination.replicate(0, SOURCE_STREAM, source,
                         new ReplicationParams().replicationChannel(replayChannel).stopPosition(65568));
                     await("invalid bounded frame position", () -> {

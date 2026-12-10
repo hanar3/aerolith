@@ -83,6 +83,48 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `PersistentSubscriptionTest.shouldReplayFromSpecificMidRecordingPosition` | `subscription_check` | A declined aligned block is redelivered at the same position. The factory retries an initial disconnected result and the client consumes the stopped Java recording to the confirmed tail. |
 | `PersistentSubscriptionTest.shouldRecoverWhenThePersistentPublicationIsRestartedWhileOnLive` | `ReplicationInterop.merge`, native `persistent-live` probe | Closes a real live publication, waits for recovery, extends the source with a new session, and asserts a second merge and gap-free delivery. The fixture uses dynamic receive ports. |
 
+## M8 verification
+
+| Check | Evidence against Rust | Scope |
+| --- | --- | --- |
+| Recording, control and replay | `recording_interop.py --replay --control --c-client /path/to/control_client` | macOS ARM64, both pinned drivers. Java drives recording, replay, listing and response-mode replay. The C client verifies descriptor and position. The Rust client also connects to the Java Archive and replays its recording. |
+| Storage and recovery | `storage_completion.py` | macOS ARM64. Java replays the results of Rust migration, CRC-32 and CRC-32C repairs and legacy major-2 conversion. |
+| Replication and subscription | `replication_interop.py` | Runs the M7 scenarios above. See the platform and driver matrix for successful combinations. |
+| `ReplicateRecordingTest` stopped, bounded and resumed remote scenarios | `replication_network.py` | Linux x86_64. The Java source and Rust destination use independent driver, storage and network namespaces. The destination uses the original Java client to verify signals, positions and replayed frames. |
+
+Run the original Java reference suites from the pinned Aeron checkout.
+
+```sh
+./gradlew :aeron-system-tests:test --no-daemon \
+  --tests '*ReplayMergeTest' --tests '*ReplicateRecordingTest' \
+  --tests '*PollingPersistentSubscriptionTest'
+```
+
+The Linux ARM64 Java baseline passed all 202 cases with 1 GiB of container
+shared memory. The total includes 39 replication cases, three replay-merge
+cases, and 160 persistent-subscription cases. The ARM64 macOS Java baseline
+passed 192 of 202 cases. Ten uncontrolled
+persistent-subscription cases could not bind the fixed UDP port 2000.
+An isolated rerun on macOS also encountered port contention. All three original C suites passed on isolated Linux ARM64 with 1 GiB of
+shared memory. The C `aeron_archive_test` executable also passed on macOS. On macOS the C persistent-subscription
+executable stopped during Archive startup after a bind failure on UDP
+port 8010. The C resilience executable passed 46 of 50 cases, with failures in
+restart, Archive unavailable while live, and two dropped-response timeout
+scenarios.
+
+The C baseline selects these original targets with `ctest --output-on-failure`
+after configuring the pinned checkout with `AERON_TESTS=ON`,
+`AERON_SYSTEM_TESTS=ON`, `BUILD_AERON_ARCHIVE_API=ON`, and
+`BUILD_AERON_DRIVER=ON`.
+
+The original suites construct Java Archive and, for subscriber scenarios, the
+Java client implementations. They are a reference baseline. The Aerolith
+fixtures drive the Rust roles at the protocol boundary and map their
+assertions to the cases above. The inventory still lists upstream scenarios
+that have no Rust equivalent, including Java-specific listener and counter
+tests, tests using internal Java session mocks, and persistent-subscription
+modes outside the supported Rust API.
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.
