@@ -55,7 +55,7 @@ jobs:
             --jdk "$JAVA_HOME" \
             --jar "$RUNNER_TEMP/aeron/aeron-all/build/libs/aeron-all-1.54.3.jar" \
             --native "$RUNNER_TEMP/native-target/release/aerolith-native-recording" \
-            --scratch "$RUNNER_TEMP" > results/throughput.csv
+            --scratch "$RUNNER_TEMP" --repetitions 5 --messages 8192 > results/throughput.csv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

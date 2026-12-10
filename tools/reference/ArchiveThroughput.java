@@ -46,7 +46,7 @@ class ArchiveThroughput {
                  .messageTimeoutNs(20_000_000_000L))) {
             for (int i = 3; i < args.length; i++) {
                 int payload = Integer.parseInt(args[i]);
-                run(aeron, archive, payload, Math.min(512, count), false);
+                run(aeron, archive, payload, Math.min(2048, count), false);
                 run(aeron, archive, payload, count, true);
             }
         }
