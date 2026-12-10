@@ -2,7 +2,7 @@
 
 mod request;
 
-pub use request::{PositionKind, Request, SourceLocation};
+pub use request::{PositionKind, ReplicationParams, Request, SourceLocation};
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -236,6 +236,14 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
     }
 
     pub fn begin(&mut self, request: Request<'_>) -> Result<i64, ClientError> {
+        self.begin_with_file_io_limit(request, None)
+    }
+
+    pub(crate) fn begin_with_file_io_limit(
+        &mut self,
+        request: Request<'_>,
+        file_io_limit: Option<i32>,
+    ) -> Result<i64, ClientError> {
         if !self.connected || self.closed {
             return Err(ClientError::Disconnected);
         }
@@ -245,7 +253,7 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
         let session = self.session.expect("connected session");
         let correlation = self.next_correlation()?;
         let prefix = [session, correlation];
-        let (bytes, awaiting) = request.encode(prefix)?;
+        let (bytes, awaiting) = request.encode(prefix, file_io_limit)?;
         self.queue(correlation, awaiting, bytes);
         Ok(correlation)
     }

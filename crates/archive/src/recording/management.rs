@@ -22,6 +22,18 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         position: i64,
     ) -> Result<(), RecordingError> {
         let destination = RecordingId(position);
+        if self.replications.iter().any(|replication| {
+            replication.targets(id) || (template == MIGRATE && replication.targets(destination))
+        }) {
+            self.reply(
+                session,
+                correlation,
+                2,
+                1,
+                "recording has an active replication",
+            );
+            return Ok(());
+        }
         if (template == PURGE_RECORDING
             && (self.replays.iter().any(|replay| replay.covers(id))
                 || self

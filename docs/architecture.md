@@ -64,7 +64,27 @@ catalog rewrite costs before optimizing.
 
 **Control.** The Archive binds a session to its request image and retains one listing cursor and a bounded response queue per session. Authentication may accept, challenge, or reject. Policy callbacks run on the Archive owner with bounded credential and principal data. Authorize by schema and template before dispatch. The queue retains replies across backpressure and a timeout reclaims stalled sessions. Listings advance one entry per duty cycle and retain their slot until the final response is published. Compare this against the upstream conductor's larger scan batches when measuring listing throughput. The client is also caller-driven with one outstanding command. It exposes descriptors and asynchronous signals as events, scopes replies by session and correlation, and reports a timeout without automatically retrying a mutation.
 
-**Replication.** Coordinate remote connect, descriptor lookup and replay with local recording and optional live destination. Carry a replication ID through local and remote handles, revalidate metadata before extension, and test cancellation and failure at each transition with the expected signals and cleanup. Replay merge and persistent subscription are client-side orchestration that exercises these server primitives.
+**Replication.** The destination owner drives one bounded state machine per
+session. It starts an Archive client on the replaceable transport, obtains the
+source descriptor, reserves a destination recording ID, and requests replay.
+The initial slice associates the receiving subscription with the source replay
+session ID before validating its join position and geometry. The recorder
+accepts aligned data blocks and padding through the existing storage writer,
+with a type-100 recording counter for the replica. The destination caps writes
+at the requested position and confirms a formerly live source's stop before
+reporting synchronization. After cancellation the committed destination stop
+can serve as the next request's start. The fixed-channel slice retains one
+source client per replication for correlation and lifetime isolation. Upstream
+also supports multi-destination subscriptions for live joins. The owner shares its writer quota with
+local recordings and limits replication work and response buffering per cycle.
+Reuse of shared source clients and native destination joining require
+measurement and separate lifecycle tests.
+
+Replay merge and persistent subscriptions are client-side orchestration. For
+live replication merge, prove that both replay and live transports feed the
+same image before removing the replay destination. Compare end-to-end
+positions and signals with the pinned `ReplicationSession` and `ReplayMerge`.
+
 
 
 **Storage and shutdown.** One writable process owns the directory. Conductor serializes mutations and reserves recording/range use against worker starts. A destructive operation starts only when the relevant upstream state allows it and the affected readers/writers have reached the necessary handoff. Match stop-position persistence, signals and delete scheduling per operation. During shutdown, stop admission, request worker termination, collect terminal progress, release worker resources, persist catalog and close the mark file last. Validate fault outcomes around disk full, file creation/sync, rollover, catalog updates, deletion/rename, and process kill. The persistent format and sync policy follow [ADR 003](adr/003-storage.md).

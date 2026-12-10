@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use aerolith_archive::recording::{
-    BlockPoll, ImageInfo, RecordingTransport, ReplayCounter, ReplayPublicationSpec, ReplayTransport,
+    BlockPoll, ImageInfo, RecordingTransport, ReplayCounter, ReplayPublicationSpec,
+    ReplayTransport, ReplicationClient, ReplicationCredentials,
 };
 use aerolith_archive::transport::OfferOutcome;
 use aeron_rs::aeron::Aeron;
@@ -37,6 +38,7 @@ pub struct NativeTransport {
     counters: BTreeMap<i64, Option<Arc<Counter>>>,
     fragments: BTreeMap<(i64, i64), Vec<u8>>,
     client: Aeron,
+    directory: String,
 }
 
 impl NativeTransport {
@@ -50,7 +52,7 @@ impl NativeTransport {
             ));
         }
         let mut context = Context::new();
-        context.set_aeron_dir(directory);
+        context.set_aeron_dir(directory.clone());
         context.set_use_conductor_agent_invoker(true);
         let client = Aeron::new(context).map_err(driver)?;
         Ok(Self {
@@ -60,6 +62,7 @@ impl NativeTransport {
             counters: BTreeMap::new(),
             fragments: BTreeMap::new(),
             client,
+            directory,
         })
     }
 
@@ -122,6 +125,19 @@ impl RecordingTransport for NativeTransport {
             return Err(io::Error::other("Aeron client conductor closed"));
         }
         Ok(work.max(0) as usize)
+    }
+
+    fn replication_client(
+        &mut self,
+        config: aerolith_archive::client::ClientConfig,
+        credentials: ReplicationCredentials,
+    ) -> Result<Box<dyn ReplicationClient>, aerolith_archive::client::ClientError> {
+        let remote = Self::connect(self.directory.clone())?;
+        Ok(Box::new(aerolith_archive::client::ArchiveClient::connect(
+            remote,
+            credentials,
+            config,
+        )?))
     }
 
     fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {

@@ -14,6 +14,16 @@ pub enum PositionKind {
     Maximum,
 }
 
+/// Source and destination settings for an archive-to-archive replay.
+#[derive(Default)]
+pub struct ReplicationParams<'a> {
+    pub destination: Option<RecordingId>,
+    pub stop_position: Option<i64>,
+    pub replay_channel: &'a str,
+    pub response_channel: &'a str,
+    pub credentials: &'a [u8],
+}
+
 pub enum Request<'a> {
     StartRecording {
         channel: &'a str,
@@ -99,6 +109,15 @@ pub enum Request<'a> {
     PurgeRecording {
         id: RecordingId,
     },
+    Replicate {
+        source: RecordingId,
+        source_channel: &'a str,
+        source_stream: i32,
+        params: ReplicationParams<'a>,
+    },
+    StopReplication {
+        id: i64,
+    },
     StopReplay {
         replay: i64,
     },
@@ -111,6 +130,7 @@ impl Request<'_> {
     pub(super) fn encode(
         self,
         [session, correlation]: [i64; 2],
+        file_io_limit: Option<i32>,
     ) -> Result<(Vec<u8>, Awaiting), ClientError> {
         let command = |id, fields: &[i64], variables: &[&[u8]]| {
             Ok((wire(id, fields, variables)?, Awaiting::Command))
@@ -256,7 +276,7 @@ impl Request<'_> {
                             length,
                             i64::from(counter),
                             i64::from(stream),
-                            NULL,
+                            file_io_limit.map_or(NULL, i64::from),
                             NULL,
                         ],
                         &[channel.as_bytes()],
@@ -271,7 +291,7 @@ impl Request<'_> {
                             position,
                             length,
                             i64::from(stream),
-                            NULL,
+                            file_io_limit.map_or(NULL, i64::from),
                             NULL,
                         ],
                         &[channel.as_bytes()],
@@ -297,6 +317,34 @@ impl Request<'_> {
                 destination,
             } => command(57, &[session, correlation, source.0, destination.0], &[]),
             Self::PurgeRecording { id } => command(104, &[session, correlation, id.0], &[]),
+            Self::Replicate {
+                source,
+                source_channel,
+                source_stream,
+                params,
+            } => command(
+                66,
+                &[
+                    session,
+                    correlation,
+                    source.0,
+                    params.destination.map_or(NULL, |id| id.0),
+                    params.stop_position.unwrap_or(NULL),
+                    NULL,
+                    NULL,
+                    i64::from(source_stream),
+                    NULL,
+                    NULL,
+                ],
+                &[
+                    source_channel.as_bytes(),
+                    b"",
+                    params.replay_channel.as_bytes(),
+                    params.credentials,
+                    params.response_channel.as_bytes(),
+                ],
+            ),
+            Self::StopReplication { id } => command(51, &[session, correlation, id], &[]),
             Self::StopReplay { replay } => command(7, &[session, correlation, replay], &[]),
             Self::StopAllReplays { recording } => command(
                 19,

@@ -70,6 +70,14 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ChecksumsTest`, `ReplaySessionTest.shouldDoCrcForEachDataFrame`, `ArchiveToolTests` | `storage_completion.py`, Rust checksum and repair tests | CRC-32 and CRC-32C directory handoffs pass. Offline verification detects injected payload damage and explicit repair removes the suffix. |
 | `ArchiveMigration_2_3Test` | `storage_completion.py` | Reframes a Java recording as a 2.1 fixed-slot fixture. Rust converts to a new directory and Java replays. |
 
+## M7 replication evidence
+
+| Upstream behavior | Rust or interoperability test | Status and differences |
+| --- | --- | --- |
+| `ReplicateRecordingTest` stopped, bounded and resumed scenarios | `ReplicationInterop`, `replication_interop.py` | Stopped Java-to-Rust and Rust-to-Java pass. Rust destination stops at the bound and resumes the same ID. An interior frame bound returns a correlated error and retains only the complete prefix. |
+| `ReplicateRecordingTest` follow, cancellation and replication signals | `ReplicationInterop.live` | Three concurrent replicas of an initially empty Java recording extend, cancel or complete at independently checked positions. The fixture checks a destination recording counter and same-source isolation. |
+| Unknown source, late replies and live merge | `ReplicationInterop` missing-recording case | Unknown-source error and terminal signal correlate to the replication ID. Network reconnect, live destination merge, and persistent subscription porting remain open. |
+
 ## Verification approach
 
 Run applicable upstream system scenarios through the same Java or C client connected to the Rust server via a harness that swaps endpoints. Server-internal Java tests still require faithful ports. Keep assertions, parameter variants, initial files, timeouts and ordering. Normalize only declared nondeterminism such as absolute timestamps or incidental ID allocation. Compare emitted correlation and ID relationships, ordered signals, payload bytes, reserved values, positions and terminal state. Compare Java service baselines with Java and C clients independently. Run Rust client against Java service; add Rust→Rust as a separate case.

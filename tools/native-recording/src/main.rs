@@ -48,6 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let config = RecordingConfig {
         control_channel: control,
+        control_stream_id: std::env::var("AEROLITH_CONTROL_STREAM")
+            .map_or(Ok(10), |value| value.parse())?,
         segment_length: 65_536,
         ..RecordingConfig::default()
     };

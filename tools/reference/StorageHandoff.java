@@ -31,6 +31,7 @@ class StorageHandoff {
         boolean useChallenge = action.equals("record-and-hold");
         File directory = new File(args[1]);
         long id = Long.parseLong(args[3]);
+        int controlStream = Integer.getInteger("aerolith.fixture.control.stream", 10);
         int errorBufferLength = Integer.parseInt(args[4]);
         try (var driver = MediaDriver.launch(new MediaDriver.Context()
                  .aeronDirectoryName(args[2]).threadingMode(ThreadingMode.SHARED));
@@ -41,7 +42,7 @@ class StorageHandoff {
                  .archiveClientContext(new AeronArchive.Context()
                      .controlResponseChannel("aeron:udp?endpoint=127.0.0.1:0"))
                  .localControlChannel("aeron:ipc")
-                 .localControlStreamId(10)
+                 .localControlStreamId(controlStream)
                  .replicationChannel("aeron:udp?endpoint=127.0.0.1:0")
                  .threadingMode(ArchiveThreadingMode.SHARED)
                  .segmentFileLength(65536)
@@ -51,7 +52,7 @@ class StorageHandoff {
              var client = AeronArchive.connect(new AeronArchive.Context()
                  .aeron(aeron)
                  .controlRequestChannel("aeron:ipc")
-                 .controlRequestStreamId(10)
+                 .controlRequestStreamId(controlStream)
                  .controlResponseChannel("aeron:ipc")
                  .credentialsSupplier(new CredentialsSupplier() {
                      public byte[] encodedCredentials() { return new byte[0]; }
@@ -72,6 +73,11 @@ class StorageHandoff {
                     historyReplay(client, id, 65472, 65664);
                 }
                 case "history-record" -> historyRecord(aeron, client);
+                case "history-record-and-hold" -> {
+                    historyRecord(aeron, client);
+                    System.out.println("READY");
+                    System.in.read();
+                }
                 case "history-detach" -> {
                     client.detachSegments(id, 65536);
                     ensure(client.getStartPosition(id) == 65536, "detached start");

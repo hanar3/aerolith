@@ -336,3 +336,37 @@ Aeron bytes. If Rust is interrupted during staging, run Rust recovery before
 handing the directory to Java. Major-0 and major-1 upgrades, custom checksum
 algorithms, asymmetric checksum configuration and power-loss qualification
 remain outside the verified scope. [Pinned ArchiveConductor](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveConductor.java) · [Pinned Catalog](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/Catalog.java) · [Pinned ArchiveMigration_2_3](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ArchiveMigration_2_3.java)
+
+## M7 replication verification
+
+The initial M7 slice supports stopped, bounded and live-follow replication
+through fixed channels. The destination uses the replaceable transport for its
+source Archive client, records into the existing storage format, and provides
+a type-100 destination recording counter.
+
+| Direction or scenario | Observed result with Aeron 1.54.3 on ARM64 macOS |
+| --- | --- |
+| Java Archive to Rust Archive | Stopped and bounded replication retained payloads, reserved values, start and stop positions. A bounded recording resumed into the same destination ID. An interior frame stop returned an error and preserved the preceding complete frames. |
+| Rust Archive to Java Archive | The unmodified Java service replicated and replayed the stopped Rust source with exact frame positions and contents. |
+| Concurrent live replicas | Three sessions began on an empty live source. One was cancelled, one completed at its bound, and one followed the source to its final stop. The latter confirmed the source stop before sending SYNC. |
+| Failure and lifecycle | An unknown source produced an error correlated to the replication ID, followed by REPLICATE_END. Cancellation finalized the written prefix. The fixture checks EXTEND, SYNC and REPLICATE_END where applicable. |
+
+Run with the native adapter built from the pinned source package.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/replication_interop.py \
+  --jdk /path/to/jdk --jar /path/to/aeron-all-1.54.3.jar \
+  --native tools/native-recording/target/debug/aerolith-native-recording
+```
+
+The fixtures use IPC control and fixed IPC or UDP loopback replay. A new
+replica preserves source geometry and start metadata. Continuing an existing
+target requires matching geometry and an in-range destination stop. Configure
+the source response channel explicitly when IPC does not connect the two
+drivers. Each replication owns a remote client and consumes part of the shared
+recording-writer budget. The default concurrent replication limit is four.
+
+Live follow runs over the source replay. Live destination merge, tagged
+replication, response-mode replication, replay merge, persistent subscriptions,
+and automatic reconnect remain open. Multi-host replication and replicated
+checksummed directories remain unqualified. [Pinned ReplicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplicationSession.java) · [Pinned ReplayMerge](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java)

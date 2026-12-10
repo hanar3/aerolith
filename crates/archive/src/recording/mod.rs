@@ -4,7 +4,10 @@ pub(crate) mod control;
 mod listing;
 mod management;
 mod replay;
+mod replication;
 mod security;
+
+pub use replication::{ReplicationClient, ReplicationCredentials};
 
 pub use replay::{ReplayCounter, ReplayPublicationSpec, ReplayTransport};
 pub use security::{Authentication, ControlSecurity};
@@ -39,6 +42,17 @@ pub struct ImageInfo {
 pub trait RecordingTransport: ReplayTransport {
     fn drive(&mut self) -> io::Result<usize> {
         Ok(0)
+    }
+
+    /// Open a source Archive client without exposing its driver handles.
+    fn replication_client(
+        &mut self,
+        _config: crate::client::ClientConfig,
+        _credentials: ReplicationCredentials,
+    ) -> Result<Box<dyn ReplicationClient>, crate::client::ClientError> {
+        Err(crate::client::ClientError::Protocol(
+            "replication transport is unavailable",
+        ))
     }
 
     fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64>;
@@ -89,6 +103,10 @@ pub struct RecordingConfig {
     pub control_stream_id: i32,
     pub max_recordings: usize,
     pub max_replays: usize,
+    pub max_replications: usize,
+    pub replication_channel: String,
+    pub replication_response_channel: String,
+    pub replication_response_stream: i32,
     pub max_control_sessions: usize,
     pub segment_length: u32,
     pub response_timeout: Duration,
@@ -101,6 +119,10 @@ impl Default for RecordingConfig {
             control_stream_id: 10,
             max_recordings: 20,
             max_replays: 20,
+            max_replications: 4,
+            replication_channel: "aeron:ipc".into(),
+            replication_response_channel: "aeron:ipc".into(),
+            replication_response_stream: 20,
             max_control_sessions: 20,
             segment_length: 128 * 1024 * 1024,
             response_timeout: Duration::from_secs(5),
@@ -192,6 +214,9 @@ pub struct RecordingArchive<T> {
     control: i64,
     next_session: i64,
     next_replay: u32,
+    next_replication: i64,
+    replications: Vec<replication::Replication>,
+    replication_images: Vec<i64>,
     replays: Vec<replay::Replay>,
     sessions: BTreeMap<i64, Session>,
     subscriptions: BTreeMap<i64, Subscription>,
@@ -243,6 +268,9 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             control,
             next_session: 1,
             next_replay: 1,
+            next_replication: 1,
+            replications: Vec::new(),
+            replication_images: Vec::new(),
             replays: Vec::new(),
             sessions: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
@@ -263,13 +291,17 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let driver = self.transport.drive()?;
         let requests = self.poll_requests()?;
         let recordings = self.poll_recordings()?;
+        let replications = self.poll_replications()?;
         let replays = self.poll_replays()?;
         let listings = self.poll_listings()?;
         let responses = self.flush_responses()?;
-        Ok(driver + requests + recordings + replays + listings + responses)
+        Ok(driver + requests + recordings + replications + replays + listings + responses)
     }
 
     pub fn shutdown(mut self) -> Result<(), RecordingError> {
+        while !self.replications.is_empty() {
+            self.finish_replication(self.replications.len() - 1, false, true)?;
+        }
         self.stop_all_replays(RecordingId(NULL))?;
         self.storage.close()?;
         for (_, recording) in self.recordings {
@@ -333,7 +365,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 .retain(|&(sub, image)| sub != id || self.images.contains(&image));
             for index in 0..self.images.len() {
                 let image = self.images[index];
-                if self.recordings.len() >= self.config.max_recordings
+                if self.storage.active_recording_count() >= self.config.max_recordings
                     || extension.is_some_and(|id| self.storage.recording_position(id).is_some())
                 {
                     break;
@@ -457,25 +489,13 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         } else {
             self.storage.start_recording(stream)?
         };
-        let identity = info.source_identity.as_bytes();
-        let identity = &identity[..identity.len().min(88)];
-        let mut key = [0; 112];
-        key[..8].copy_from_slice(&id.0.to_le_bytes());
-        key[8..12].copy_from_slice(&info.session_id.to_le_bytes());
-        key[12..16].copy_from_slice(&(identity.len() as i32).to_le_bytes());
-        key[16..16 + identity.len()].copy_from_slice(identity);
-        let archive_offset = 16 + identity.len();
-        key[archive_offset..archive_offset + 8]
-            .copy_from_slice(&self.storage.archive_id().to_le_bytes());
-        let mut label = format!("rec-pos: {} {} {} ", id.0, info.session_id, spec.stream_id);
-        let suffix = format!(" - archiveId={}", self.storage.archive_id());
-        let channel_len = spec.stripped.len().min(380 - label.len() - suffix.len());
-        label.push_str(&spec.stripped[..channel_len]);
-        label.push_str(&suffix);
-        let counter = self.transport.add_counter(
-            POSITION_COUNTER_TYPE,
-            &key[..archive_offset + 8],
-            &label,
+        let counter = add_position_counter(
+            &mut self.transport,
+            self.storage.archive_id(),
+            id,
+            spec.stream_id,
+            &spec.stripped,
+            &info,
         )?;
         self.recordings.insert(
             (subscription, image),
@@ -549,4 +569,29 @@ impl<T: RecordingTransport> RecordingArchive<T> {
     ) -> Result<Option<crate::storage::RecordingDescriptor>, StorageError> {
         self.storage.recording(id)
     }
+}
+
+fn add_position_counter(
+    transport: &mut impl RecordingTransport,
+    archive_id: i64,
+    id: RecordingId,
+    stream_id: i32,
+    channel: &str,
+    info: &ImageInfo,
+) -> io::Result<i64> {
+    let identity = info.source_identity.as_bytes();
+    let identity = &identity[..identity.len().min(88)];
+    let mut key = [0; 112];
+    key[..8].copy_from_slice(&id.0.to_le_bytes());
+    key[8..12].copy_from_slice(&info.session_id.to_le_bytes());
+    key[12..16].copy_from_slice(&(identity.len() as i32).to_le_bytes());
+    key[16..16 + identity.len()].copy_from_slice(identity);
+    let archive_offset = 16 + identity.len();
+    key[archive_offset..archive_offset + 8].copy_from_slice(&archive_id.to_le_bytes());
+    let mut label = format!("rec-pos: {} {} {} ", id.0, info.session_id, stream_id);
+    let suffix = format!(" - archiveId={}", archive_id);
+    let channel_len = channel.len().min(380 - label.len() - suffix.len());
+    label.push_str(&channel[..channel_len]);
+    label.push_str(&suffix);
+    transport.add_counter(POSITION_COUNTER_TYPE, &key[..archive_offset + 8], &label)
 }

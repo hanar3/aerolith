@@ -384,6 +384,23 @@ impl ArchiveStorage {
         RecordingReader::new(&self.directory, descriptor, self.config.checksum)
     }
 
+    pub(crate) fn prepare_replica(
+        &mut self,
+        source: &RecordingDescriptor,
+    ) -> Result<RecordingId, StorageError> {
+        self.check_health()?;
+        source.stream.validate()?;
+        let result = (|| {
+            let id = self
+                .catalog
+                .add(&source.stream, source.start_timestamp_ms)?;
+            self.catalog
+                .stop(id, source.stream.start_position, source.start_timestamp_ms)?;
+            Ok(id)
+        })();
+        result.or_else(|error| self.write_failure(error))
+    }
+
     /// Creates a new descriptor and first segment for the supplied stream.
     pub fn start_recording(&mut self, stream: RecordingSpec) -> Result<RecordingId, StorageError> {
         self.check_health()?;
@@ -431,6 +448,10 @@ impl ArchiveStorage {
         }
         self.active.remove(&id);
         Ok(position)
+    }
+
+    pub(crate) fn active_recording_count(&self) -> usize {
+        self.active.len()
     }
 
     /// Reports the written position while a recording is active.

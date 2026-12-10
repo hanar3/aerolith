@@ -22,6 +22,13 @@ CRC. Explicit repair of an unfinished checksummed recording removes a
 checksum-invalid final frame after validating the retained prefix and checking
 for a zero suffix. See the [M6 filesystem and handoff limits](compatibility.md#m6-storage-management-verification).
 
+M7 binds a replica to a single source replay session and validates join
+position and stream geometry before opening its writer. The destination holds
+the recording reservation through cleanup and rejects conflicting history
+edits. It never writes a partial frame past a requested stop. Record-position
+counters advance after storage accepts the block. Synchronization after a
+formerly live replay requires a matching source stop-position response.
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |

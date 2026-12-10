@@ -21,6 +21,7 @@ use super::Authentication;
 use super::management::{
     ATTACH, DELETE_DETACHED, DETACH, MIGRATE, PURGE_RECORDING, PURGE_SEGMENTS, TRUNCATE,
 };
+use super::replication::{REPLICATE, REPLICATE_2, STOP_REPLICATION, TAGGED_REPLICATE};
 use super::security::SessionAuth;
 
 const CONTROL_RESPONSE: u16 = 1;
@@ -231,6 +232,10 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                     counter_id: bounded.then(|| scalar(5) as i32),
                 })?;
             }
+            REPLICATE | REPLICATE_2 | TAGGED_REPLICATE => {
+                self.start_replication(session, correlation, message)?
+            }
+            STOP_REPLICATION => self.stop_replication(session, correlation, scalar(2))?,
             STOP_REPLAY => {
                 self.stop_replay(scalar(2))?;
                 self.reply(session, correlation, NULL, 0, "");
@@ -461,6 +466,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 return Ok(());
             }
             if self.storage.recording_position(id).is_some()
+                || self.replications.iter().any(|entry| entry.targets(id))
                 || self
                     .subscriptions
                     .values()
@@ -477,7 +483,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             }
         }
         if self.subscriptions.len() >= self.config.max_recordings
-            || self.recordings.len() >= self.config.max_recordings
+            || self.storage.active_recording_count() >= self.config.max_recordings
         {
             self.reply(
                 session,
@@ -624,6 +630,25 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let subscription = &self.subscriptions[&completion.subscription];
         let session = subscription.session;
         let correlation = subscription.correlation;
+        self.send_recording_signal(
+            session,
+            correlation,
+            completion.recording.0,
+            completion.subscription,
+            completion.position,
+            signal,
+        );
+    }
+
+    pub(super) fn send_recording_signal(
+        &mut self,
+        session: i64,
+        correlation: i64,
+        recording: i64,
+        subscription: i64,
+        position: i64,
+        signal: i64,
+    ) {
         self.enqueue(
             session,
             encode_control(
@@ -631,9 +656,9 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 &[
                     session,
                     correlation,
-                    completion.recording.0,
-                    completion.subscription,
-                    completion.position,
+                    recording,
+                    subscription,
+                    position,
                     signal,
                 ],
                 &[],
@@ -643,15 +668,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
     }
 
     pub(super) fn delete_signal(&mut self, session: i64, correlation: i64, id: RecordingId) {
-        self.enqueue(
-            session,
-            encode_control(
-                RECORDING_SIGNAL,
-                &[session, correlation, id.0, NULL, NULL, 6],
-                &[],
-            )
-            .expect("fixed DELETE signal"),
-        );
+        self.send_recording_signal(session, correlation, id.0, NULL, NULL, 6);
     }
 
     fn enqueue(&mut self, session: i64, message: Vec<u8>) {
