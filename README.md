@@ -1,0 +1,80 @@
+# Aerolith
+
+Aerolith is a native Rust implementation of the Aeron Archive service and
+client. It uses a replaceable transport and runs alongside an external Aeron
+Media Driver. The MVP targets Aeron **1.54.3**, pinned at
+`eb673942a2e9f8e24978be56c38357b41f2c250f`.
+
+The verified scenarios cover recording, replay, catalog queries, storage
+management, replication, and replay-to-live delivery. The workspace contains
+the Archive library, binary codecs, and an offline inspection and recovery
+tool. The standalone adapter is experimental and uses the pinned
+`aeron-rs` 0.1.8 package with the patch checked into this repository.
+See the [compatibility matrix](docs/compatibility.md) for tested platforms,
+channel combinations, and outstanding gaps.
+
+## Build and verify
+
+Install Rust **1.92 or newer** on Linux or macOS. The workspace tests run
+without a Media Driver. Use a fresh directory for the following storage
+round trip. It creates a sample recording, reads it back, and checks the
+offline inspector.
+
+```sh
+cargo test --locked --workspace
+cargo build --locked -p aerolith-archive --bin aerolith-archive-tool --example storage_handoff
+
+work=$(mktemp -d)
+target/debug/examples/storage_handoff write "$work/archive" 0
+target/debug/examples/storage_handoff read "$work/archive" 0 rust
+target/debug/aerolith-archive-tool list "$work/archive"
+target/debug/aerolith-archive-tool verify "$work/archive" 0
+```
+
+Keep recovery and repair commands offline. Use the same checksum mode that
+the archive directory was created with.
+
+## Run with pinned Aeron
+
+Install JDK 25, Python 3.12 or newer with tar data filter support, Git, curl,
+and patch. Set `JAVA_HOME` to the JDK directory. In the same shell as above,
+obtain the pinned Aeron checkout and build its runnable JAR.
+
+```sh
+git clone https://github.com/aeron-io/aeron.git "$work/aeron"
+git -C "$work/aeron" checkout --detach eb673942a2e9f8e24978be56c38357b41f2c250f
+(cd "$work/aeron" && ./gradlew :aeron-all:shadowJar)
+
+curl --fail --location \
+  https://static.crates.io/crates/aeron-rs/aeron-rs-0.1.8.crate \
+  --output "$work/aeron-rs.crate"
+python3 tools/native-recording/build.py "$work/aeron-rs.crate" --release
+```
+
+The adapter build verifies the source package checksum before patching it.
+Run the end-to-end fixture from the Aerolith checkout. It launches its own
+drivers and archives and checks replication, replay merge and persistent
+recovery against the pinned Java implementation.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/replication_interop.py \
+  --jdk "$JAVA_HOME" \
+  --jar "$work/aeron/aeron-all/build/libs/aeron-all-1.54.3.jar" \
+  --native tools/native-recording/target/release/aerolith-native-recording
+```
+
+For standalone operation, start the pinned Media Driver, then run
+`aerolith-native-recording DRIVER_DIRECTORY ARCHIVE_DIRECTORY` with stdin
+open. Connect using the same driver directory, request channel `aeron:ipc`,
+and request stream 10. After `READY`, the adapter serves Archive requests.
+Press Enter or close stdin to shut it down cleanly.
+
+## Project status
+
+See the [roadmap](docs/roadmap.md#next-roadmap) for follow-up work and the
+[benchmark results](docs/benchmarking.md#linux-x86_64-results) for the current
+IPC baseline. Follow [AGENTS.md](AGENTS.md) when contributing and see
+[SECURITY.md](SECURITY.md) for reporting security issues.
+
+The Cargo packages are marked `publish = false`. The upstream codec schema
+includes its [Apache-2.0 license](crates/codec/schema/LICENSE).
