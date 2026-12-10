@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test fixed-channel recording replication in both Java/Rust directions."""
+"""Verify M7 replication and subscription paths against pinned Java Aeron."""
 
 import argparse
 import os
@@ -46,17 +46,24 @@ def main():
                 "-cp", os.pathsep.join((str(root), str(args.jar)))]
         src = root / "source"
         driver_dir = root / "java-source-driver"
-        fixture = java + ["-Daerolith.fixture.control.stream=11", "StorageHandoff",
+        remote_control = loopback_channel()
+        fixture = java + ["-Daerolith.fixture.control.stream=11",
+                          f"-Daerolith.fixture.control.remote={remote_control}", "StorageHandoff",
                           "history-record-and-hold", src, driver_dir, "0", "1048576"]
         with process(fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as source:
             ready(source)
             with process([args.native, driver_dir, root / "rust-destination"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True) as destination:
                 ready(destination)
-                subprocess.run(java + ["ReplicationInterop", driver_dir, loopback_channel()], check=True, timeout=55)
+                subprocess.run(java + ["ReplicationInterop", driver_dir, loopback_channel(), "rust", loopback_channel().replace("endpoint=", "control="),
+                                       loopback_channel(), remote_control, loopback_channel(), loopback_channel(),
+                                       loopback_channel(), loopback_channel(), loopback_channel(), args.native], check=True, timeout=85)
                 stop(destination)
             stop(source)
-        print("Java Archive to Rust Archive: stopped, resumed, concurrent live, bounded and cancelled replication passed.", flush=True)
+        print("Java to Rust: stopped, resumed, concurrent live, bounded, cancelled, tagged, "
+              "UDP response-mode and merged replication passed.", flush=True)
+        print("Rust subscriber against Java Archive: wildcard replay merge, rejected-block redelivery, "
+              "and live loss, catch-up and rejoin passed.", flush=True)
 
         driver_dir = root / "rust-source-driver"
         with process(java + [f"-Daeron.dir={driver_dir}", "io.aeron.driver.MediaDriver"]) as driver:
@@ -66,7 +73,7 @@ def main():
                          text=True, env=dict(os.environ, AEROLITH_CONTROL_STREAM="11")) as source:
                 ready(source)
                 subprocess.run(java + ["ReplicationInterop", driver_dir, loopback_channel(),
-                                       root / "java-destination"], check=True, timeout=35)
+                                       "java", root / "java-destination"], check=True, timeout=35)
                 stop(source)
         print("Rust Archive to Java Archive: stopped replication passed.", flush=True)
 

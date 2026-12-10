@@ -118,6 +118,9 @@ pub enum Request<'a> {
     StopReplication {
         id: i64,
     },
+    ReplayToken {
+        id: RecordingId,
+    },
     StopReplay {
         replay: i64,
     },
@@ -345,6 +348,7 @@ impl Request<'_> {
                 ],
             ),
             Self::StopReplication { id } => command(51, &[session, correlation, id], &[]),
+            Self::ReplayToken { id } => command(105, &[session, correlation, id.0], &[]),
             Self::StopReplay { replay } => command(7, &[session, correlation, replay], &[]),
             Self::StopAllReplays { recording } => command(
                 19,

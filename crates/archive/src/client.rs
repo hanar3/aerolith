@@ -1,6 +1,12 @@
 //! Caller-driven Aeron Archive client with one outstanding command.
 
 mod request;
+pub(crate) mod subscription;
+
+pub use subscription::{
+    MergeDestinations, PersistentConfig, PersistentSubscription, ReplayMerge, ReplayMergeConfig,
+    SubscriptionPoll,
+};
 
 pub use request::{PositionKind, ReplicationParams, Request, SourceLocation};
 
@@ -29,6 +35,18 @@ pub trait ClientTransport {
     fn response_connected(&mut self, subscription: i64) -> io::Result<bool>;
     fn close_publication(&mut self, publication: i64) -> io::Result<()>;
     fn close_subscription(&mut self, subscription: i64) -> io::Result<()>;
+}
+
+/// Start a replay associated with a pre-registered response-mode subscription.
+pub struct ResponseReplay<'a> {
+    pub id: RecordingId,
+    pub position: i64,
+    pub length: i64,
+    pub stream: i32,
+    pub channel: &'a str,
+    pub subscription: i64,
+    pub token: i64,
+    pub file_io_limit: Option<i32>,
 }
 
 pub struct ClientConfig {
@@ -70,6 +88,7 @@ impl Credentials for () {
 #[derive(Debug)]
 pub enum ClientError {
     Transport(io::Error),
+    Rejected(Rejection),
     Protocol(&'static str),
     Busy,
     /// A successfully offered mutation may have taken effect before a timeout.
@@ -81,6 +100,11 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(error) => write!(output, "archive client transport: {error}"),
+            Self::Rejected(error) => write!(
+                output,
+                "archive rejected request ({}): {}",
+                error.code, error.message
+            ),
             Self::Protocol(message) => output.write_str(message),
             Self::Busy => output.write_str("archive client already has an outstanding request"),
             Self::Timeout => output.write_str("archive client request timed out"),
@@ -174,6 +198,9 @@ pub struct ArchiveClient<T: ClientTransport, C: Credentials = ()> {
     transport: T,
     credentials: C,
     publication: i64,
+    alternate_publication: Option<i64>,
+    request_channel: String,
+    request_stream: i32,
     subscription: i64,
     session: Option<i64>,
     timeout: Duration,
@@ -207,7 +234,7 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
         {
             crate::recording::control::bind_response_channel(&config.request_channel, subscription)
         } else {
-            config.request_channel
+            config.request_channel.clone()
         };
         let publication = match transport.publish(&request_channel, config.request_stream) {
             Ok(publication) => publication,
@@ -220,6 +247,9 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
             transport,
             credentials,
             publication,
+            alternate_publication: None,
+            request_channel: config.request_channel,
+            request_stream: config.request_stream,
             subscription,
             session: None,
             timeout: config.timeout,
@@ -258,6 +288,46 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
         Ok(correlation)
     }
 
+    pub fn begin_response_replay(
+        &mut self,
+        replay: ResponseReplay<'_>,
+    ) -> Result<i64, ClientError> {
+        if !self.connected || self.closed {
+            return Err(ClientError::Disconnected);
+        }
+        if self.pending.is_some() {
+            return Err(ClientError::Busy);
+        }
+        if !crate::recording::control::response_mode(replay.channel) || replay.token == NULL {
+            return Err(ClientError::Protocol(
+                "response replay requires a token and response-mode channel",
+            ));
+        }
+        let session = self.session.expect("connected session");
+        let correlation = self.next_correlation()?;
+        let bytes = wire(
+            6,
+            &[
+                session,
+                correlation,
+                replay.id.0,
+                replay.position,
+                replay.length,
+                i64::from(replay.stream),
+                replay.file_io_limit.map_or(NULL, i64::from),
+                replay.token,
+            ],
+            &[replay.channel.as_bytes()],
+        )?;
+        let channel = crate::recording::control::bind_response_channel(
+            &self.request_channel,
+            replay.subscription,
+        );
+        self.alternate_publication = Some(self.transport.publish(&channel, self.request_stream)?);
+        self.queue(correlation, Awaiting::Command, bytes);
+        Ok(correlation)
+    }
+
     pub fn begin_close(&mut self) -> Result<(), ClientError> {
         if !self.connected || self.closed {
             return Err(ClientError::Disconnected);
@@ -275,11 +345,18 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
             return Ok(None);
         }
         let result = self.poll_inner();
-        if result.is_err() {
+        let cleanup = if (self.pending.is_none() || result.is_err())
+            && let Some(publication) = self.alternate_publication.take()
+        {
+            self.transport.close_publication(publication)
+        } else {
+            Ok(())
+        };
+        if result.is_err() || cleanup.is_err() {
             self.closed = true;
             self.pending = None;
         }
-        result
+        result.and_then(|event| cleanup.map(|()| event).map_err(ClientError::from))
     }
 
     fn poll_inner(&mut self) -> Result<Option<Event>, ClientError> {
@@ -289,7 +366,10 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
                 return Err(ClientError::Timeout);
             }
             if let Some(bytes) = &pending.outbound {
-                match self.transport.offer(self.publication, bytes)? {
+                match self.transport.offer(
+                    self.alternate_publication.unwrap_or(self.publication),
+                    bytes,
+                )? {
                     OfferOutcome::Published => {
                         pending.outbound = None;
                         match pending.awaiting {
@@ -505,6 +585,9 @@ impl<T: ClientTransport, C: Credentials> ArchiveClient<T, C> {
 
 impl<T: ClientTransport, C: Credentials> Drop for ArchiveClient<T, C> {
     fn drop(&mut self) {
+        if let Some(publication) = self.alternate_publication.take() {
+            let _ = self.transport.close_publication(publication);
+        }
         let _ = self.transport.close_publication(self.publication);
         let _ = self.transport.close_subscription(self.subscription);
     }

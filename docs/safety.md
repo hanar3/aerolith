@@ -29,6 +29,8 @@ edits. It never writes a partial frame past a requested stop. Record-position
 counters advance after storage accepts the block. Synchronization after a
 formerly live replay requires a matching source stop-position response.
 
+M7 uses the same adapter to submit manual destination commands and read image progress. The adapter reads only active local socket counters with a matching subscription status ID and checks the address length against the counter key before borrowing the bytes. Subscriber callbacks borrow within the owning duty cycle, and accepting a complete aligned block is the only path that advances its delivery cursor. The live recording handoff retains one writer and one position counter. M7 adds no first-party unsafe code.
+
 ## Invariants to establish
 
 | Area | Required invariant | Evidence |

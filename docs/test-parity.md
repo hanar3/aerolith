@@ -70,13 +70,18 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ChecksumsTest`, `ReplaySessionTest.shouldDoCrcForEachDataFrame`, `ArchiveToolTests` | `storage_completion.py`, Rust checksum and repair tests | CRC-32 and CRC-32C directory handoffs pass. Offline verification detects injected payload damage and explicit repair removes the suffix. |
 | `ArchiveMigration_2_3Test` | `storage_completion.py` | Reframes a Java recording as a 2.1 fixed-slot fixture. Rust converts to a new directory and Java replays. |
 
-## M7 replication evidence
+## M7 replication and subscription evidence
 
 | Upstream behavior | Rust or interoperability test | Status and differences |
 | --- | --- | --- |
 | `ReplicateRecordingTest` stopped, bounded and resumed scenarios | `ReplicationInterop`, `replication_interop.py` | Stopped Java-to-Rust and Rust-to-Java pass. Rust destination stops at the bound and resumes the same ID. An interior frame bound returns a correlated error and retains only the complete prefix. |
 | `ReplicateRecordingTest` follow, cancellation and replication signals | `ReplicationInterop.live` | Three concurrent replicas of an initially empty Java recording extend, cancel or complete at independently checked positions. The fixture checks a destination recording counter and same-source isolation. |
-| Unknown source, late replies and live merge | `ReplicationInterop` missing-recording case | Unknown-source error and terminal signal correlate to the replication ID. Network reconnect, live destination merge, and persistent subscription porting remain open. |
+| Unknown source | `ReplicationInterop` missing-recording case | Unknown-source error and terminal signal correlate to the replication ID. |
+| `ReplicateRecordingTest.shouldReplicateLiveRecordingAndMerge` | `ReplicationInterop.merge` | Adapted to fixed loopback and a dynamic MDC publisher. Checks EXTEND, MERGE, REPLICATE_END, continued recording, exact replay positions and payloads after the handoff. |
+| `ReplicateRecordingTest.shouldReplicateStoppedRecordingWithResponseChannel` and tagged scenarios | `ReplicationInterop` | Stopped replication uses a UDP response channel and explicit source control response channel. Tagged subscription resolves an ephemeral port. Both replay the full result including term rollover and reserved values. Shared tagged follower coverage remains open. |
+| `ReplayMergeTest.shouldMergeFromReplayToLive` | `ReplicationInterop.merge` and `subscription_check` | Native client joins pinned Java replay at a mid-recording position using a wildcard replay destination. It checks the merge position and continues receiving live frames to the agreed position. |
+| `PersistentSubscriptionTest.shouldReplayFromSpecificMidRecordingPosition` | `subscription_check` | A declined aligned block is redelivered at the same position. The factory retries an initial disconnected result and the client consumes the stopped Java recording to the confirmed tail. |
+| `PersistentSubscriptionTest.shouldRecoverWhenThePersistentPublicationIsRestartedWhileOnLive` | `ReplicationInterop.merge`, native `persistent-live` probe | Closes a real live publication, waits for recovery, extends the source with a new session, and asserts a second merge and gap-free delivery. The fixture uses dynamic receive ports. |
 
 ## Verification approach
 

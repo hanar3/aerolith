@@ -821,7 +821,7 @@ pub(crate) fn bind_response_channel(channel: &str, correlation: i64) -> String {
     bound
 }
 
-fn channel_details(channel: &str, stream_id: i32) -> Result<(String, String), ()> {
+pub(super) fn channel_details(channel: &str, stream_id: i32) -> Result<(String, String), ()> {
     let (media, query) = channel.split_once('?').unwrap_or((channel, ""));
     if !matches!(media, "aeron:ipc" | "aeron:udp") {
         return Err(());

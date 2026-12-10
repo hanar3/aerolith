@@ -65,27 +65,36 @@ catalog rewrite costs before optimizing.
 **Control.** The Archive binds a session to its request image and retains one listing cursor and a bounded response queue per session. Authentication may accept, challenge, or reject. Policy callbacks run on the Archive owner with bounded credential and principal data. Authorize by schema and template before dispatch. The queue retains replies across backpressure and a timeout reclaims stalled sessions. Listings advance one entry per duty cycle and retain their slot until the final response is published. Compare this against the upstream conductor's larger scan batches when measuring listing throughput. The client is also caller-driven with one outstanding command. It exposes descriptors and asynchronous signals as events, scopes replies by session and correlation, and reports a timeout without automatically retrying a mutation.
 
 **Replication.** The destination owner drives one bounded state machine per
-session. It starts an Archive client on the replaceable transport, obtains the
-source descriptor, reserves a destination recording ID, and requests replay.
-The initial slice associates the receiving subscription with the source replay
-session ID before validating its join position and geometry. The recorder
-accepts aligned data blocks and padding through the existing storage writer,
-with a type-100 recording counter for the replica. The destination caps writes
-at the requested position and confirms a formerly live source's stop before
-reporting synchronization. After cancellation the committed destination stop
-can serve as the next request's start. The fixed-channel slice retains one
-source client per replication for correlation and lifetime isolation. Upstream
-also supports multi-destination subscriptions for live joins. The owner shares its writer quota with
-local recordings and limits replication work and response buffering per cycle.
-Reuse of shared source clients and native destination joining require
-measurement and separate lifecycle tests.
+session. A source Archive client obtains the descriptor and starts replay.
+The destination validates image geometry and join position before extending
+its recording. The existing storage writer commits aligned blocks and
+updates the type-100 recording counter. A bounded replica checks the stop
+against frame boundaries, and a live-follow replica verifies the final
+source stop before reporting synchronization. The committed destination stop
+can serve as the next request's start. Each replication has a separate source
+control session and shares the Archive's recording-writer budget.
 
-Replay merge and persistent subscriptions are client-side orchestration. For
-live replication merge, prove that both replay and live transports feed the
-same image before removing the replay destination. Compare end-to-end
-positions and signals with the pinned `ReplicationSession` and `ReplayMerge`.
+Tagged replication uses a manual UDP subscription, where the adapter can
+resolve an ephemeral receive port. Response-mode replication registers the
+receiver first, obtains a source replay token, and sends the replay command
+over an exclusive control publication associated with that receiver. For a
+live merge, the destination only removes the replay path at the recorded
+tail with two active transports feeding the same image. It transfers the
+existing subscription, writer and counter to the normal recording loop before
+emitting MERGE and ending replication. The recording can continue without a
+new writer, position reset, or counter allocation.
 
-
+**Replay merge and persistent subscriptions.** The client duty cycle owns the
+Archive connection and data subscription. It queries the recording's maximum
+position and uses manual UDP destinations to keep replay and live traffic in
+one image. As in upstream ReplayMerge it checks the term-based catch-up
+window and waits for overlapping transports. The application accepts or
+declines complete aligned blocks. Acceptance advances the resume cursor.
+Persistent delivery can replace a failed connection and reopen replay from
+that cursor, and refreshes a stopped descriptor to discover an extension.
+The application owns checkpoint persistence and any fragment assembly.
+The adapter extension exposes destination commands, resolved local endpoints
+and image progress while driver handles stay behind the transport seam.
 
 **Storage and shutdown.** One writable process owns the directory. Conductor serializes mutations and reserves recording/range use against worker starts. A destructive operation starts only when the relevant upstream state allows it and the affected readers/writers have reached the necessary handoff. Match stop-position persistence, signals and delete scheduling per operation. During shutdown, stop admission, request worker termination, collect terminal progress, release worker resources, persist catalog and close the mark file last. Validate fault outcomes around disk full, file creation/sync, rollover, catalog updates, deletion/rename, and process kill. The persistent format and sync policy follow [ADR 003](adr/003-storage.md).
 

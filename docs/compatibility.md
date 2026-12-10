@@ -339,17 +339,20 @@ remain outside the verified scope. [Pinned ArchiveConductor](https://github.com/
 
 ## M7 replication verification
 
-The initial M7 slice supports stopped, bounded and live-follow replication
-through fixed channels. The destination uses the replaceable transport for its
-source Archive client, records into the existing storage format, and provides
-a type-100 destination recording counter.
+The destination uses the replaceable transport for its source Archive client,
+writes the existing storage format, and provides a type-100 recording counter.
+The pinned reference is Aeron 1.54.3 at `eb673942a2e9f8e24978be56c38357b41f2c250f`.
 
-| Direction or scenario | Observed result with Aeron 1.54.3 on ARM64 macOS |
+| Direction or scenario | Observed result on ARM64 macOS with the pinned Java Media Driver |
 | --- | --- |
-| Java Archive to Rust Archive | Stopped and bounded replication retained payloads, reserved values, start and stop positions. A bounded recording resumed into the same destination ID. An interior frame stop returned an error and preserved the preceding complete frames. |
+| Java Archive to Rust Archive | Stopped and bounded replication retained payloads, reserved values, and start and stop positions. The same destination ID resumed from a partial stop. An interior frame bound returned an error and preserved the preceding complete frames. |
 | Rust Archive to Java Archive | The unmodified Java service replicated and replayed the stopped Rust source with exact frame positions and contents. |
-| Concurrent live replicas | Three sessions began on an empty live source. One was cancelled, one completed at its bound, and one followed the source to its final stop. The latter confirmed the source stop before sending SYNC. |
-| Failure and lifecycle | An unknown source produced an error correlated to the replication ID, followed by REPLICATE_END. Cancellation finalized the written prefix. The fixture checks EXTEND, SYNC and REPLICATE_END where applicable. |
+| Concurrent live replicas | Three sessions began at an empty live tail. One was cancelled, one completed at its bound, and one confirmed the final source stop before sending SYNC. |
+| Tagged and response-mode replication | Tagged replication resolved a wildcard UDP port. Response-mode replication used a replay token and receiver-associated UDP control publication. Both produced a complete recording across a term boundary. |
+| Live replication merge | An MDC recording sent EXTEND, MERGE and REPLICATE_END. The same target accepted further live frames and Java replayed the complete stream with exact positions and reserved values. |
+| Replay merge | The Rust client caught up from a nonzero position over a wildcard replay destination, joined live, and delivered new publication data. |
+| Persistent subscription | The Rust client retried a disconnected factory, redelivered a declined block, and reached the stopped tail. Another client lost a live image, resumed the same recording after Java extended it with a new publication, and rejoined live at the accepted cursor with a fresh dynamic receive port. |
+| Correlated errors and cleanup | An unknown source produced a replication-ID-correlated error followed by REPLICATE_END. Cancellation finalized the written prefix. |
 
 Run with the native adapter built from the pinned source package.
 
@@ -359,14 +362,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/reference/replication_interop.py \
   --native tools/native-recording/target/debug/aerolith-native-recording
 ```
 
-The fixtures use IPC control and fixed IPC or UDP loopback replay. A new
-replica preserves source geometry and start metadata. Continuing an existing
-target requires matching geometry and an in-range destination stop. Configure
-the source response channel explicitly when IPC does not connect the two
-drivers. Each replication owns a remote client and consumes part of the shared
+Continuing replication requires matching recording geometry and an in-range
+destination stop. Each replication owns its remote client and shares the
 recording-writer budget. The default concurrent replication limit is four.
+After a replication interruption the owner can explicitly resume the same
+target. Client subscription recovery retries connection and image loss at the
+last accepted block boundary. The subscriber delivers raw aligned Aeron
+blocks. The caller assembles fragmented messages and saves durable cursors.
 
-Live follow runs over the source replay. Live destination merge, tagged
-replication, response-mode replication, replay merge, persistent subscriptions,
-and automatic reconnect remain open. Multi-host replication and replicated
-checksummed directories remain unqualified. [Pinned ReplicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplicationSession.java) · [Pinned ReplayMerge](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java)
+M7 covers the paths above. Shared tagged followers, independent authenticated
+replication, multi-host and C-driver permutations of the new paths, and
+replication of checksummed directories remain unqualified. Persistent
+delivery from an unspecified live position, Java/C-equivalent listeners
+and counters, and fixed live-port reuse after a publication restart remain
+outside the verified scope. [Pinned ReplicationSession](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/ReplicationSession.java) · [Pinned ReplayMerge](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java) · [Pinned PersistentSubscription](https://github.com/aeron-io/aeron/blob/eb673942a2e9f8e24978be56c38357b41f2c250f/aeron-archive/src/main/java/io/aeron/archive/client/PersistentSubscription.java)

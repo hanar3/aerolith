@@ -4,6 +4,7 @@
 mod adapter;
 mod client_check;
 mod security_check;
+mod subscription_check;
 
 use std::io::{self, Read};
 use std::sync::mpsc;
@@ -22,6 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &driver,
             args.next().as_deref() == Some("--expect-challenge"),
         );
+    }
+    if directory == "--subscription-check" {
+        return subscription_check::run(args);
     }
     let archive = args.next().ok_or("missing archive directory")?;
     let control = args

@@ -9,11 +9,16 @@ use aerolith_codec::{
 
 use crate::client::{
     ArchiveClient, ClientConfig, ClientError, ClientTransport, Credentials, Event, PositionKind,
-    Request,
+    Request, ResponseReplay,
+    subscription::{merge_replay_channel, parameter, udp_destination},
 };
 use crate::storage::{ArchiveStorage, RecordingDescriptor, RecordingId, StorageError};
 
-use super::{BlockPoll, MAX_PENDING, NULL, RecordingArchive, RecordingError, RecordingTransport};
+use super::{
+    BlockPoll, MAX_PENDING, NULL, Recording, RecordingArchive, RecordingError, RecordingTransport,
+    Subscription,
+    control::{channel_details, response_mode},
+};
 
 pub(super) const REPLICATE: u16 = 50;
 pub(super) const STOP_REPLICATION: u16 = 51;
@@ -34,6 +39,9 @@ pub trait ReplicationClient {
     ) -> Result<i64, ClientError>;
     fn poll(&mut self) -> Result<Option<Event>, ClientError>;
     fn begin_close(&mut self) -> Result<(), ClientError>;
+    fn begin_response_replay(&mut self, _: ResponseReplay<'_>) -> Result<i64, ClientError> {
+        Err(ClientError::Protocol("response replay unavailable"))
+    }
 }
 
 impl<T: ClientTransport, C: Credentials> ReplicationClient for ArchiveClient<T, C> {
@@ -51,6 +59,10 @@ impl<T: ClientTransport, C: Credentials> ReplicationClient for ArchiveClient<T, 
 
     fn begin_close(&mut self) -> Result<(), ClientError> {
         ArchiveClient::begin_close(self)
+    }
+
+    fn begin_response_replay(&mut self, replay: ResponseReplay<'_>) -> Result<i64, ClientError> {
+        ArchiveClient::begin_response_replay(self, replay)
     }
 }
 
@@ -71,10 +83,13 @@ impl Credentials for ReplicationCredentials {
 enum Phase {
     Connecting,
     Descriptor,
+    Prepare(Instant),
+    Token,
     Replay,
     Image(Instant),
     Counter { image: i64, since: Instant },
     Copying { image: i64 },
+    LivePosition { image: i64 },
     ConfirmStop,
 }
 
@@ -84,6 +99,7 @@ enum Step {
     Work,
     Created,
     Writing,
+    Merged { image: i64 },
     Finished { synced: bool },
 }
 
@@ -138,6 +154,13 @@ pub(super) struct Replication {
     requested_session: Option<i32>,
     file_io_limit: Option<i32>,
     channel: String,
+    subscription_channel: Option<String>,
+    replay_destination: Option<String>,
+    live_destination: Option<String>,
+    tags: Option<(i64, i64)>,
+    replay_added: bool,
+    live_added: bool,
+    next_position_check: Instant,
     timeout: Duration,
     client: Box<dyn ReplicationClient>,
     phase: Phase,
@@ -226,15 +249,19 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         let mut variable = message.variable();
         let mut next_field = || variable.next().flatten().unwrap_or_default();
         let request_channel = parse_channel(next_field())?;
-        let live_destination = next_field();
-        if !live_destination.is_empty()
-            || kind == TAGGED_REPLICATE
-            || (modern && (fixed(5) != NULL || fixed(6) != NULL))
-        {
-            return Err(Failure::invalid(
-                "live merge and tagged replication require destination joins",
-            ));
-        }
+        let live_destination = parse_channel(next_field())?;
+        let live_destination = (!live_destination.is_empty()).then_some(live_destination);
+        let tags = match kind {
+            TAGGED_REPLICATE => (fixed(4), fixed(5)),
+            REPLICATE_2 => (fixed(5), fixed(6)),
+            _ => (NULL, NULL),
+        };
+        let tags = (tags.0 != NULL || tags.1 != NULL).then_some({
+            (
+                if tags.0 == NULL { id } else { tags.0 },
+                if tags.1 == NULL { id } else { tags.1 },
+            )
+        });
         let mut channel = if modern {
             parse_channel(next_field())?
         } else {
@@ -256,18 +283,24 @@ impl<T: RecordingTransport> RecordingArchive<T> {
         if response.is_empty() {
             response.clone_from(&self.config.replication_response_channel);
         }
-        if !fixed_channel(&request_channel)
-            || !fixed_channel(&channel)
-            || !fixed_channel(&response)
-            || channel.split_once('?').is_some_and(|(_, query)| {
-                query.split('|').any(|part| part.starts_with("session-id="))
-            })
+        let requested_stop = (modern && fixed(4) != NULL).then(|| fixed(4));
+        if !aeron_channel(&request_channel)
+            || !aeron_channel(&response)
+            || !aeron_channel(&channel)
+            || field(&channel, "session-id").is_some()
+            || ((tags.is_some() || live_destination.is_some())
+                && (!channel.starts_with("aeron:udp?")
+                    || field(&channel, "endpoint").is_none()
+                    || field(&channel, "control-mode").is_some()))
+            || live_destination
+                .as_deref()
+                .is_some_and(|live| !udp_destination(live))
+            || (live_destination.is_some() && requested_stop.is_some())
         {
             return Err(Failure::invalid(
-                "replication requires fixed Aeron channels without a preset replay session",
+                "invalid replication channel, tags or live merge limit",
             ));
         }
-        let requested_stop = (modern && fixed(4) != NULL).then(|| fixed(4));
         if requested_stop.is_some_and(|stop| stop < 0 || stop % 32 != 0) || source.0 < 0 {
             return Err(Failure::invalid(
                 "invalid source ID or replication stop position",
@@ -301,6 +334,13 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             requested_session,
             file_io_limit: (modern && fixed(8) > 0).then(|| fixed(8) as i32),
             channel,
+            subscription_channel: None,
+            replay_destination: None,
+            live_destination,
+            tags,
+            replay_added: false,
+            live_added: false,
+            next_position_check: Instant::now(),
             timeout: self.config.response_timeout,
             client,
             phase: Phase::Connecting,
@@ -410,6 +450,7 @@ impl<T: RecordingTransport> RecordingArchive<T> {
                 Ok(Step::Work) => {}
                 Ok(Step::Created) => self.replication_event(index, position, 3),
                 Ok(Step::Writing) => self.replication_event(index, position, 2),
+                Ok(Step::Merged { image }) => self.handoff_replication(index, image)?,
                 Ok(Step::Finished { synced }) => self.finish_replication(index, synced, false)?,
                 Err(error) => {
                     let (owner, id) = (entry.owner, entry.id);
@@ -420,6 +461,51 @@ impl<T: RecordingTransport> RecordingArchive<T> {
             work += 1;
         }
         Ok(work)
+    }
+
+    fn handoff_replication(&mut self, index: usize, image: i64) -> Result<(), RecordingError> {
+        let entry = &mut self.replications[index];
+        let subscription = entry.subscription.expect("merged subscription");
+        let channel = entry
+            .subscription_channel
+            .take()
+            .expect("manual subscription channel");
+        let stream = entry
+            .descriptor
+            .as_ref()
+            .expect("source descriptor")
+            .stream
+            .stream_id;
+        let (stripped, key) = channel_details(&channel, stream).expect("validated manual channel");
+        self.subscriptions.insert(
+            subscription,
+            Subscription {
+                session: entry.owner,
+                correlation: entry.id,
+                stream_id: stream,
+                original: channel,
+                stripped,
+                key,
+                auto_stop: true,
+                extension: entry.destination,
+                announced: true,
+                retiring: false,
+            },
+        );
+        self.recordings.insert(
+            (subscription, image),
+            Recording {
+                id: entry.destination.expect("merged recording"),
+                counter: entry.counter.take().expect("merged recording counter"),
+                position: entry.position,
+                announced: true,
+            },
+        );
+        entry.writing = false;
+        let position = entry.position;
+        self.replication_event(index, position, 4);
+        self.replications[index].subscription.take();
+        self.finish_replication(index, false, true)
     }
 
     fn replication_event(&mut self, index: usize, position: i64, signal: i64) {
@@ -473,12 +559,27 @@ impl Replication {
                 message: "unknown source recording".into(),
             }),
             (Phase::Descriptor, Some(Event::Recording { descriptor, .. })) => {
-                self.prepare(storage, descriptor)
+                self.prepare(transport, storage, descriptor)
             }
             (Phase::Replay, _) if self.position == self.limit.unwrap_or(i64::MAX) => {
                 Ok(Step::Finished {
                     synced: self.source_stop() == Some(self.position),
                 })
+            }
+            (Phase::Prepare(started), _) => self.prepare_replay(transport, started),
+            (Phase::Token, Some(Event::Response { relevant_id, .. })) => {
+                self.client.begin_response_replay(ResponseReplay {
+                    id: self.source,
+                    position: self.position,
+                    length: self.replay_length(),
+                    stream: self.source_stream(),
+                    channel: &self.channel,
+                    subscription: self.subscription.expect("response subscription"),
+                    token: relevant_id,
+                    file_io_limit: self.file_io_limit,
+                })?;
+                self.phase = Phase::Replay;
+                Ok(Step::Work)
             }
             (Phase::Replay, Some(Event::Response { relevant_id, .. })) => {
                 let replay = session_channel(&self.channel, relevant_id as i32);
@@ -489,7 +590,9 @@ impl Replication {
                     .stream
                     .stream_id;
                 self.replay = Some(relevant_id);
-                self.subscription = Some(transport.subscribe(&replay, stream)?);
+                if self.subscription.is_none() {
+                    self.subscription = Some(transport.subscribe(&replay, stream)?);
+                }
                 self.phase = Phase::Image(Instant::now());
                 Ok(Step::Work)
             }
@@ -560,7 +663,30 @@ impl Replication {
                     Ok(Step::Idle)
                 }
             }
-            (Phase::Copying { image }, _) => self.copy(transport, storage, image),
+            (Phase::Copying { image }, _) => {
+                let step = self.copy(transport, storage, image)?;
+                if self.live_destination.is_some()
+                    && matches!(self.phase, Phase::Copying { .. })
+                    && Instant::now() >= self.next_position_check
+                {
+                    self.client.begin(
+                        Request::RecordingPosition {
+                            id: self.source,
+                            kind: PositionKind::Active,
+                        },
+                        None,
+                    )?;
+                    self.phase = Phase::LivePosition { image };
+                    return Ok(Step::Work);
+                }
+                Ok(step)
+            }
+            (Phase::LivePosition { image }, Some(Event::Response { relevant_id, .. })) => {
+                self.phase = Phase::Copying { image };
+                self.next_position_check = Instant::now() + Duration::from_millis(10);
+                self.try_join(transport, image, relevant_id)
+            }
+            (Phase::LivePosition { image }, _) => self.copy(transport, storage, image),
             (Phase::ConfirmStop, Some(Event::Response { relevant_id, .. })) => {
                 if relevant_id == self.position {
                     Ok(Step::Finished { synced: true })
@@ -580,10 +706,16 @@ impl Replication {
 
     fn prepare(
         &mut self,
+        transport: &mut impl RecordingTransport,
         storage: &mut ArchiveStorage,
         descriptor: RecordingDescriptor,
     ) -> Result<Step, Failure> {
         let source = &descriptor.stream;
+        if self.live_destination.is_some() && descriptor.stop_position.is_some() {
+            return Err(Failure::invalid(
+                "live merge requires an active source recording",
+            ));
+        }
         if self
             .file_io_limit
             .is_some_and(|limit| limit < source.mtu_length as i32)
@@ -631,24 +763,174 @@ impl Replication {
         self.position = position;
         self.limit = limit;
         self.phase = Phase::Replay;
-        if limit != Some(position) {
-            let replay_channel = self
-                .requested_session
-                .map(|id| session_channel(&self.channel, id));
-            self.client.begin(
-                Request::Replay {
-                    id: self.source,
-                    position,
-                    length: limit.map_or(NULL, |stop| stop - position),
-                    channel: replay_channel.as_deref().unwrap_or(&self.channel),
-                    stream: source.stream_id,
-                    counter: None,
-                },
-                self.file_io_limit,
-            )?;
-        }
         self.descriptor = Some(descriptor);
+        if limit != Some(position) {
+            let multiple = self.tags.is_some() || self.live_destination.is_some();
+            let wildcard =
+                field(&self.channel, "endpoint").is_some_and(|endpoint| endpoint.ends_with(":0"));
+            let response = response_mode(&self.channel);
+            if multiple || wildcard || response {
+                let channel = if multiple {
+                    let mut channel = format!(
+                        "aeron:udp?control-mode=manual|session-id={}",
+                        self.replay_session()
+                    );
+                    if let Some((channel_tag, subscription_tag)) = self.tags {
+                        channel = parameter(
+                            &channel,
+                            "tags",
+                            &format!("{channel_tag},{subscription_tag}"),
+                        );
+                    }
+                    let endpoint =
+                        field(&self.channel, "endpoint").expect("validated replay endpoint");
+                    self.replay_destination = Some(format!("aeron:udp?endpoint={endpoint}"));
+                    channel
+                } else if response {
+                    self.channel.clone()
+                } else {
+                    session_channel(&self.channel, self.replay_session())
+                };
+                self.subscription = Some(transport.subscribe(&channel, self.source_stream())?);
+                self.subscription_channel = Some(channel);
+                self.phase = Phase::Prepare(Instant::now());
+            } else {
+                let channel = self.requested_session.map_or_else(
+                    || self.channel.clone(),
+                    |id| session_channel(&self.channel, id),
+                );
+                self.begin_replay(&channel)?;
+            }
+        }
         Ok(if created { Step::Created } else { Step::Work })
+    }
+
+    fn source_stream(&self) -> i32 {
+        self.descriptor
+            .as_ref()
+            .expect("source descriptor")
+            .stream
+            .stream_id
+    }
+
+    fn replay_session(&self) -> i32 {
+        let original = self
+            .descriptor
+            .as_ref()
+            .expect("source descriptor")
+            .stream
+            .session_id;
+        if self.live_destination.is_some() {
+            original
+        } else {
+            self.requested_session.unwrap_or(original)
+        }
+    }
+
+    fn replay_length(&self) -> i64 {
+        self.limit.map_or(NULL, |stop| stop - self.position)
+    }
+
+    fn begin_replay(&mut self, channel: &str) -> Result<(), Failure> {
+        self.client.begin(
+            Request::Replay {
+                id: self.source,
+                position: self.position,
+                length: self.replay_length(),
+                channel,
+                stream: self.source_stream(),
+                counter: None,
+            },
+            self.file_io_limit,
+        )?;
+        self.phase = Phase::Replay;
+        Ok(())
+    }
+
+    fn prepare_replay(
+        &mut self,
+        transport: &mut impl RecordingTransport,
+        started: Instant,
+    ) -> Result<Step, Failure> {
+        if started.elapsed() >= self.timeout {
+            return Err(Failure::connection(
+                "replication subscription did not register",
+            ));
+        }
+        let subscription = self.subscription.expect("early replay subscription");
+        if let Some(destination) = &self.replay_destination
+            && !self.replay_added
+        {
+            match transport.add_destination(subscription, destination) {
+                Ok(()) => self.replay_added = true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(Step::Idle);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if response_mode(&self.channel) {
+            self.client
+                .begin(Request::ReplayToken { id: self.source }, None)?;
+            self.phase = Phase::Token;
+        } else {
+            let mut channel = self.channel.clone();
+            if field(&channel, "endpoint").is_some_and(|endpoint| endpoint.ends_with(":0")) {
+                let Some(endpoint) = transport.subscription_endpoint(subscription)? else {
+                    return Ok(Step::Idle);
+                };
+                channel = parameter(&channel, "endpoint", &endpoint);
+            }
+            let channel = if self.live_destination.is_some() {
+                merge_replay_channel(&channel, self.replay_session())
+            } else {
+                session_channel(&channel, self.replay_session())
+            };
+            self.begin_replay(&channel)?;
+        }
+        Ok(Step::Work)
+    }
+
+    fn try_join(
+        &mut self,
+        transport: &mut impl RecordingTransport,
+        image: i64,
+        target: i64,
+    ) -> Result<Step, Failure> {
+        if target < 0 {
+            return Err(Failure::invalid(
+                "live merge requires an active source recording",
+            ));
+        }
+        let subscription = self.subscription.expect("manual subscription");
+        let progress = transport
+            .image_progress(subscription, image)?
+            .ok_or_else(|| Failure::connection("live merge replay image closed"))?;
+        let lag = target.saturating_sub(progress.position);
+        if !self.live_added {
+            let term_length = self
+                .descriptor
+                .as_ref()
+                .expect("source descriptor")
+                .stream
+                .term_length;
+            if lag <= i64::from(term_length / 4).min(32 * 1024 * 1024) {
+                transport.add_destination(
+                    subscription,
+                    self.live_destination.as_deref().expect("live destination"),
+                )?;
+                self.live_added = true;
+            }
+        } else if lag <= 0 && progress.active_transports >= 2 {
+            transport.remove_destination(
+                subscription,
+                self.replay_destination
+                    .as_deref()
+                    .expect("replay destination"),
+            )?;
+            return Ok(Step::Merged { image });
+        }
+        Ok(Step::Work)
     }
 
     fn copy(
@@ -687,7 +969,7 @@ impl Replication {
             });
         }
         if poll == BlockPoll::EndOfImage {
-            if self.source_stop().is_some() {
+            if self.source_stop().is_some() || matches!(self.phase, Phase::LivePosition { .. }) {
                 return Err(Failure::connection(
                     "source replay ended before the requested position",
                 ));
@@ -717,16 +999,17 @@ fn parse_channel(bytes: &[u8]) -> Result<String, Failure> {
     Ok(std::str::from_utf8(bytes).expect("ASCII channel").into())
 }
 
-fn fixed_channel(channel: &str) -> bool {
-    let (media, query) = channel.split_once('?').unwrap_or((channel, ""));
-    matches!(media, "aeron:ipc" | "aeron:udp")
-        && !query
-            .split('|')
-            .filter_map(|parameter| parameter.split_once('='))
-            .any(|(key, value)| {
-                key == "control-mode"
-                    || (matches!(key, "endpoint" | "control") && value.ends_with(":0"))
-            })
+fn aeron_channel(channel: &str) -> bool {
+    matches!(channel.split('?').next(), Some("aeron:ipc" | "aeron:udp"))
+}
+
+fn field<'a>(channel: &'a str, key: &str) -> Option<&'a str> {
+    channel
+        .split_once('?')?
+        .1
+        .split('|')
+        .filter_map(|part| part.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
 }
 
 fn session_channel(channel: &str, session: i32) -> String {

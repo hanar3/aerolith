@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use aerolith_archive::recording::{
-    BlockPoll, ImageInfo, RecordingTransport, ReplayCounter, ReplayPublicationSpec,
+    BlockPoll, ImageInfo, ImageProgress, RecordingTransport, ReplayCounter, ReplayPublicationSpec,
     ReplayTransport, ReplicationClient, ReplicationCredentials,
 };
 use aerolith_archive::transport::OfferOutcome;
@@ -138,6 +138,79 @@ impl RecordingTransport for NativeTransport {
             credentials,
             config,
         )?))
+    }
+
+    fn add_destination(&mut self, subscription: i64, channel: &str) -> io::Result<()> {
+        driver_uri(channel)?;
+        let handle = self
+            .subscription(subscription)?
+            .ok_or(io::ErrorKind::WouldBlock)?;
+        lock(&handle)?
+            .add_destination(channel.into())
+            .map_err(driver)?;
+        Ok(())
+    }
+
+    fn remove_destination(&mut self, subscription: i64, channel: &str) -> io::Result<()> {
+        driver_uri(channel)?;
+        let handle = self
+            .subscription(subscription)?
+            .ok_or(io::ErrorKind::WouldBlock)?;
+        lock(&handle)?
+            .remove_destination(channel.into())
+            .map_err(driver)?;
+        Ok(())
+    }
+
+    fn image_progress(
+        &mut self,
+        subscription: i64,
+        image: i64,
+    ) -> io::Result<Option<ImageProgress>> {
+        use aeron_rs::concurrent::logbuffer::log_buffer_descriptor::{
+            LOG_META_DATA_SECTION_INDEX, active_transport_count,
+        };
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(None);
+        };
+        let handle = lock(&handle)?;
+        Ok(handle
+            .images()
+            .iter()
+            .find(|entry| entry.correlation_id() == image && !entry.is_closed())
+            .map(|entry| ImageProgress {
+                position: entry.position(),
+                active_transports: active_transport_count(
+                    &entry
+                        .log_buffers()
+                        .atomic_buffer(LOG_META_DATA_SECTION_INDEX),
+                ),
+            }))
+    }
+
+    fn subscription_endpoint(&mut self, subscription: i64) -> io::Result<Option<String>> {
+        let Some(handle) = self.subscription(subscription)? else {
+            return Ok(None);
+        };
+        let status = lock(&handle)?.channel_status_id();
+        let counters = self.client.counters_reader().map_err(driver)?;
+        let mut endpoint = None;
+        counters.for_each(|id, kind, key, _| {
+            // DRIVER_LOCAL_SOCKET_ADDRESS_STATUS. The key holds status ID,
+            // address length and ASCII address. ACTIVE is 1.
+            if kind == 14
+                && key.get::<i32>(0) == status
+                && counters.counter_value(id).ok() == Some(1)
+            {
+                let length = key.get::<i32>(4);
+                if length > 0 && length <= key.capacity() - 8 {
+                    endpoint = std::str::from_utf8(key.as_sub_slice(8, length))
+                        .ok()
+                        .map(str::to_owned);
+                }
+            }
+        });
+        Ok(endpoint)
     }
 
     fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64> {

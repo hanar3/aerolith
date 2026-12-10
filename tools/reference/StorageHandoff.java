@@ -32,13 +32,16 @@ class StorageHandoff {
         File directory = new File(args[1]);
         long id = Long.parseLong(args[3]);
         int controlStream = Integer.getInteger("aerolith.fixture.control.stream", 10);
+        String remoteControl = System.getProperty("aerolith.fixture.control.remote");
         int errorBufferLength = Integer.parseInt(args[4]);
         try (var driver = MediaDriver.launch(new MediaDriver.Context()
                  .aeronDirectoryName(args[2]).threadingMode(ThreadingMode.SHARED));
              var archive = Archive.launch(new Archive.Context()
                  .aeronDirectoryName(driver.aeronDirectoryName())
                  .archiveDir(directory)
-                 .controlChannelEnabled(false)
+                 .controlChannelEnabled(remoteControl != null)
+                 .controlChannel(remoteControl == null ? "aeron:udp?endpoint=127.0.0.1:0" : remoteControl)
+                 .controlStreamId(controlStream)
                  .archiveClientContext(new AeronArchive.Context()
                      .controlResponseChannel("aeron:udp?endpoint=127.0.0.1:0"))
                  .localControlChannel("aeron:ipc")

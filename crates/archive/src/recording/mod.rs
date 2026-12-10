@@ -37,6 +37,12 @@ pub struct ImageInfo {
     pub source_identity: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ImageProgress {
+    pub position: i64,
+    pub active_transports: i32,
+}
+
 /// Subscriptions, images, publications and counters are adapter-owned.
 /// IDs remain valid until the corresponding remove operation.
 pub trait RecordingTransport: ReplayTransport {
@@ -53,6 +59,27 @@ pub trait RecordingTransport: ReplayTransport {
         Err(crate::client::ClientError::Protocol(
             "replication transport is unavailable",
         ))
+    }
+
+    fn add_destination(&mut self, _subscription: i64, _channel: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn remove_destination(&mut self, _subscription: i64, _channel: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn image_progress(
+        &mut self,
+        _subscription: i64,
+        _image: i64,
+    ) -> io::Result<Option<ImageProgress>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Resolve a single locally bound UDP endpoint after asynchronous registration.
+    fn subscription_endpoint(&mut self, _subscription: i64) -> io::Result<Option<String>> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn subscribe(&mut self, channel: &str, stream_id: i32) -> io::Result<i64>;

@@ -18,6 +18,7 @@ name = "aerolith-native-recording"
 version = "0.1.0"
 dependencies = [
  "aerolith-archive",
+ "aerolith-codec",
  "aeron-rs",
 ]
 
