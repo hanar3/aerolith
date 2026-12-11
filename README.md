@@ -1,8 +1,8 @@
 # Aerolith
 
 Aerolith is a native Rust implementation of the Aeron Archive service and
-client. It uses a replaceable transport and runs alongside an external Aeron
-Media Driver. The MVP targets Aeron **1.54.3**, pinned at
+client. It can run in-process for embedded storage or use a replaceable
+transport with an external Aeron Media Driver. The MVP targets Aeron **1.54.3**, pinned at
 `eb673942a2e9f8e24978be56c38357b41f2c250f`.
 
 The verified scenarios cover recording, replay, catalog queries, storage
@@ -12,6 +12,62 @@ tool. The standalone adapter is experimental and uses the pinned
 `aeron-rs` 0.1.8 package with the patch checked into this repository.
 See the [compatibility matrix](docs/compatibility.md) for tested platforms,
 channel combinations, and outstanding gaps.
+
+## Quickstart from crates.io
+
+On Linux or macOS with Rust **1.92 or newer**, add
+[`aerolith-archive`](https://crates.io/crates/aerolith-archive) to your application
+with `cargo add aerolith-archive@0.1.0`. Cargo resolves the codec dependency
+automatically.
+
+### Record and replay in a fresh project
+
+The application supplies event payloads. Aerolith handles the framing and
+stores a local archive without IPC or a Media Driver.
+
+```sh
+cargo new --bin aerolith-demo
+cd aerolith-demo
+cargo add aerolith-archive@0.1.0
+
+cat > src/main.rs <<'RS'
+use aerolith_archive::storage::{ArchiveStorage, RecordingSpec, StorageConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut archive = ArchiveStorage::open("demo-archive", StorageConfig::default())?;
+    let recording = archive.start_recording(RecordingSpec::embedded(44))?;
+    for event in [b"order received".as_slice(), b"order filled".as_slice()] {
+        archive.append_event(recording, event)?;
+    }
+    archive.stop_recording(recording)?;
+
+    let mut reader = archive.event_reader(recording)?;
+    while let Some(event) = reader.next_event()? {
+        println!("{}", std::str::from_utf8(event)?);
+    }
+    println!("Recording ID: {}", recording.0);
+    archive.close()?;
+    Ok(())
+}
+RS
+
+cargo run
+```
+
+On the first run, this prints both events in order and `Recording ID: 0`.
+The archive stays in `demo-archive`. Each event must fit in one frame. The
+default limit is 992 payload bytes.
+
+### Install and use the archive tool
+
+```sh
+cargo install --locked aerolith-archive --version 0.1.0
+aerolith-archive-tool list demo-archive
+aerolith-archive-tool verify demo-archive 0
+```
+
+Run the last two commands from the demo directory. Use the recording ID
+from the first column of `list` when verifying another recording.
 
 ## Build and verify
 
@@ -89,7 +145,7 @@ the Archive to record the existing channel and stream. The original
 `aeron-rs` connection subscribes to replay on a separate stream and feeds
 replayed inputs through the same handler.
 
-For in-process archiving without a Media Driver, see the
+For a checkout-based demo of in-process archiving, see the
 [embedded Rust example](crates/archive/examples/application_integration.rs).
 It passes encoded event bytes to `ArchiveStorage::append_event` and reads
 the original payloads with `event_reader`. Aerolith writes the framing.
