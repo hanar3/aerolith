@@ -16,7 +16,7 @@ The maintainer approved the M0 direction with a replaceable transport from the f
 | M9 | Benchmark and optimize matched services and client paths. Measure earlier slices before optimizing. | In progress. Storage append microbenchmark and matched Java/Rust IPC throughput on hosted Linux x86_64 are recorded. Dedicated-host and UDP runs, client-only comparisons, latency, resource measurements, and durability checks remain open. See [benchmark methodology](benchmarking.md). |
 | M10 | MVP source handoff. | Quickstart, pinned build and interoperability instructions, security reporting, and Linux CI at the declared MSRV. Publication readiness remains open. |
 
-Keep each milestone change reviewable. Start from upstream citations and exact tests, land a small working slice, run normal entry points, update both matrices and record outstanding limitations. Re-check the sparse crate index before choosing a name. On Dec 9, 2026, the public index returned 404 for `aerolith`, `aerolith-archive` and `aeron-archive`. This is a point-in-time check. Prefer `aerolith-archive` as a descriptive candidate that avoids suggesting an official Aeron project. Verify repository licensing and MSRV before first packaging.
+Keep each milestone change reviewable. Start from upstream citations and exact tests, land a small working slice, run normal entry points, update both matrices and record outstanding limitations. Re-check the sparse crate index before choosing a name. On Dec 9, 2026, the public index returned 404 for `aerolith`, `aerolith-archive` and `aeron-archive`. This is a point-in-time check. Prefer `aerolith-archive` as a descriptive candidate that avoids suggesting an official Aeron project. Verify license and notice inclusion and the MSRV before first packaging.
 
 M0 checked the inventories and source references against local pinned checkouts. Runtime interop, crash scenarios and throughput are future gates. The M0 host had no Java runtime available for an upstream execution baseline.
 
@@ -40,7 +40,8 @@ M0 checked the inventories and source references against local pinned checkouts.
   benchmark and preserve positions, payloads, reserved values, and backpressure
   behavior. Dedicated hardware, UDP, latency, resource, durability and
   client-only comparisons remain open. [Benchmark results](benchmarking.md#linux-x86_64-results)
-- **Release preparation.** Confirm the project license and upstream notices,
-  review the public API and SemVer policy, complete rustdoc and examples, add
+- **Release preparation.** Aerolith is Apache-2.0 and records upstream attribution
+  in the root NOTICE. Verify that distribution artifacts include applicable
+  notices, review the public API and SemVer policy, complete rustdoc and examples, add
   release and contribution documentation, audit dependencies, and dry-run
   packaging. Releases and crate publication require maintainer approval.

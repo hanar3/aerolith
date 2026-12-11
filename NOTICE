@@ -1,0 +1,22 @@
+Aerolith
+Licensed under the Apache License, Version 2.0.
+
+Aerolith implements the Aeron Archive protocol and storage formats using
+Aeron 1.54.3 as its reference.
+
+Aeron
+https://github.com/aeron-io/aeron
+Reference commit eb673942a2e9f8e24978be56c38357b41f2c250f.
+Aerolith includes the original Aeron Archive SBE schemas under
+crates/codec/schema, Rust layout definitions generated from those schemas,
+and reference vectors emitted by Aeron codecs. The schemas and their
+accompanying Apache 2.0 license are preserved in crates/codec/schema.
+
+aeron-rs 0.1.8
+https://github.com/UnitedTraders/aeron-rs
+Copyright 2020 UT OVERSEAS INC
+Licensed under the Apache License, Version 2.0.
+The native adapter applies tools/native-recording/aeron-rs-0.1.8.patch
+to the separately obtained upstream package. That package includes its
+license and source notices, which the patch preserves. Patched files
+identify the Aerolith modifications.

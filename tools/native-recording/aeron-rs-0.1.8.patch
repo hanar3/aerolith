@@ -1,6 +1,9 @@
 --- a/src/aeron.rs
 +++ b/src/aeron.rs
-@@ -513,0 +514,20 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -513,0 +516,20 @@
 +    /// Cancel a subscription registration before the owner acquires its handle.
 +    pub fn cancel_subscription(&mut self, id: i64) -> Result<(), AeronError> {
 +        self.conductor.lock().expect("Mutex poisoned").release_subscription(id, Vec::new())
@@ -23,18 +26,24 @@
 +
 --- a/src/command/control_protocol_events.rs
 +++ b/src/command/control_protocol_events.rs
-@@ -50 +50 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -50 +52 @@
 -    ResponseOnUnavailableCounter = 0xF9,
 +    ResponseOnUnavailableCounter = 0xF09,
-@@ -51,0 +52,2 @@
+@@ -51,0 +54,2 @@
 +    ResponseOnStaticCounter = 0xF0B,
 +    ResponseOnNextAvailableSessionId = 0xF0D,
-@@ -94,0 +97,2 @@
+@@ -94,0 +99,2 @@
 +            0xF0B => Self::ResponseOnStaticCounter,
 +            0xF0D => Self::ResponseOnNextAvailableSessionId,
 --- a/src/counter.rs
 +++ b/src/counter.rs
-@@ -72,0 +73,5 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -72,0 +75,5 @@
 +    /// Publish the new counter value with release ordering.
 +    pub fn set_release(&self, value: i64) {
 +        self.atomic_counter.set_ordered(value);
@@ -42,23 +51,29 @@
 +
 --- a/src/driver_listener_adapter.rs
 +++ b/src/driver_listener_adapter.rs
-@@ -193,0 +194,3 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -193,0 +196,3 @@
 +                // This client never issues these commands. The CnC broadcast also
 +                // includes responses addressed to other clients of the driver.
 +                AeronCommand::ResponseOnStaticCounter | AeronCommand::ResponseOnNextAvailableSessionId => {}
 --- a/src/exclusive_publication.rs
 +++ b/src/exclusive_publication.rs
-@@ -116 +116,3 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -116 +118,3 @@
 -        let raw_tail = appenders[0].raw_tail();
 +        let term_count = log_buffer_descriptor::active_term_count(&log_md_buffer);
 +        let active_partition_index = log_buffer_descriptor::index_by_term_count(i64::from(term_count));
 +        let raw_tail = appenders[active_partition_index as usize].raw_tail();
-@@ -132,2 +134,2 @@
+@@ -132,2 +136,2 @@
 -            active_partition_index: 0,
 -            term_begin_position: 0,
 +            active_partition_index,
 +            term_begin_position: i64::from(term_count) * i64::from(log_buffers.atomic_buffer(0).capacity()),
-@@ -505,0 +508,92 @@
+@@ -505,0 +510,92 @@
 +    /// Publish recorded frames into the current term, rewriting publication identity.
 +    pub fn offer_recorded_block(&mut self, block: &[u8]) -> Result<i64, AeronError> {
 +        let header_length = data_frame_header::LENGTH as usize;
@@ -151,15 +166,18 @@
 +            .put_ordered::<i64>(*log_buffer_descriptor::TERM_TAIL_COUNTER_OFFSET + self.active_partition_index * 8, tail);
 +    }
 +
-@@ -571 +665 @@
+@@ -571 +667 @@
 -        let next_term_id = self.term_id + 1;
 +        let next_term_id = self.term_id.wrapping_add(1);
-@@ -578 +672 @@
+@@ -578 +674 @@
 -        let term_count = next_term_id - self.initial_term_id;
 +        let term_count = next_term_id.wrapping_sub(self.initial_term_id);
 --- a/src/image.rs
 +++ b/src/image.rs
-@@ -679,20 +679,41 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -679,20 +681,41 @@
 -        if !self.is_closed() {
 -            let position = self.subscriber_position.get();
 -            let term_offset = position as Index & self.term_length_mask;
@@ -223,7 +241,10 @@
 +        )
 --- a/src/utils/misc.rs
 +++ b/src/utils/misc.rs
-@@ -24 +24,2 @@
+@@ -0,0 +1,2 @@
++// Modified by Aerolith for its native Aeron Archive transport.
++
+@@ -24 +26,2 @@
 -pub const CACHE_LINE_LENGTH: Index = CACHE_LINE_SIZE as Index;
 +// The cache-line padding is part of the Aeron driver ABI.
 +pub const CACHE_LINE_LENGTH: Index = 64;

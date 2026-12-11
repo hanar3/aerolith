@@ -106,5 +106,9 @@ See the [roadmap](docs/roadmap.md#next-roadmap) for follow-up work and the
 IPC baseline. Follow [AGENTS.md](AGENTS.md) when contributing and see
 [SECURITY.md](SECURITY.md) for reporting security issues.
 
-The Cargo packages are marked `publish = false`. The upstream codec schema
-includes its [Apache-2.0 license](crates/codec/schema/LICENSE).
+## License
+
+Aerolith is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for
+Aeron and `aeron-rs` attribution. The upstream schemas retain their
+[original license](crates/codec/schema/LICENSE). The Cargo packages are
+marked `publish = false`.
