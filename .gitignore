@@ -2,3 +2,6 @@
 /fuzz/target/
 /fuzz/artifacts/
 /tools/native-recording/target/
+
+/tools/archive-explorer/target/
+/tools/archive-explorer/__pycache__/

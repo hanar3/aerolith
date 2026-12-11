@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aerolith Archive Explorer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><div class="brand">Aerolith</div><h1>Archive Explorer</h1></header>
+  <main>
+    <section aria-labelledby="catalog-title">
+      <div class="section-heading">
+        <h2 id="catalog-title">Recordings</h2>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <p role="status" id="catalog-status"></p>
+      <div class="scroll">
+        <table id="catalog" hidden>
+          <thead><tr><th>ID</th><th>Stream</th><th>Channel</th><th>Source</th><th>Start</th><th>Stop</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <nav aria-label="Recording pages">
+        <button id="previous" type="button" disabled>Previous</button>
+        <button id="next" type="button" disabled>Next</button>
+      </nav>
+    </section>
+    <section aria-labelledby="add-title">
+      <h2 id="add-title">Add entries</h2>
+      <form id="add">
+        <label for="stream">Stream ID</label>
+        <input id="stream" type="number" value="44" min="-2147483648" max="2147483647" required>
+        <label for="entries">Entries</label>
+        <textarea id="entries" rows="6" required aria-describedby="entry-help"></textarea>
+        <p class="muted" id="entry-help">One text entry per line. Save up to 100 entries at once, with up to 992 UTF-8 bytes per entry.</p>
+        <button class="primary" type="submit">Save as new recording</button>
+        <p role="status" id="add-status"></p>
+      </form>
+    </section>
+    <section aria-labelledby="preview-title" id="preview" hidden>
+      <h2 id="preview-title">Frame preview</h2>
+      <p role="status" id="preview-status"></p>
+      <div id="frames"></div>
+    </section>
+  </main>
+</body>
+</html>

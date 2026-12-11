@@ -1,0 +1,12 @@
+[package]
+name = "archive-explorer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace]
+
+[dependencies]
+aerolith-archive = { path = "../../crates/archive" }
+serde_json = "1"

@@ -41,6 +41,18 @@ opened the embedded example directory and replayed all three event payloads
 at positions 64, 128 and 192. The driver-free API is a Rust convenience over
 the upstream format.
 
+### Archive Explorer smoke verification
+
+On macOS ARM64, the local HTTP explorer listed and previewed a recording
+written by `application_integration`. An HTTP submission wrote a new
+recording across a term boundary. The smoke check verified the exact stop
+position, UTF-8 and hex previews, catalog pagination, persistence on reopen,
+and rejection of oversized entries and cross-origin writes. The explorer
+uses the existing catalog listing and embedded event APIs. The upstream
+`describeRecordingShouldDescribeExistingRecording` and
+`describeRecordingsShouldNotShowNonValidRecordings` cases cover the related
+catalog behavior.
+
 ## M3 recording evidence
 
 - `RecordingInterop.java` runs the unmodified Java Archive client against the Rust service with each pinned driver. It checks the IPC control handshake, duplicate start and unknown recording errors, type-100 counter discovery, position queries, START/STOP signals, multiple images, IPC/UDP/spy capture, live rollover and auto-stop. The harness verifies the resulting segment bytes. This covers parts of `BasicArchiveTest`, `ArchiveSystemTest` and `RecordingSessionTest.shouldRecordFragmentsFromImage`.

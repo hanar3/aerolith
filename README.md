@@ -13,6 +13,12 @@ tool. The standalone adapter is experimental and uses the pinned
 See the [compatibility matrix](docs/compatibility.md) for tested platforms,
 channel combinations, and outstanding gaps.
 
+## Archive Explorer
+
+The [local browser explorer](tools/archive-explorer/README.md) lists recordings,
+previews stored frames, and saves text entries to new recordings in a stopped
+archive.
+
 ## Quickstart from crates.io
 
 On Linux or macOS with Rust **1.92 or newer**, add
