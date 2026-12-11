@@ -85,12 +85,12 @@ Driver example. The shipped embedded example uses the archive crate alone.
   policies](release-policy.md). Both crate-level examples passed doctests.
 - [x] Document the 0.1 MVP scope and carry broader M8 qualification and the
   M9 large-message replay gap forward to the next roadmap.
-- [ ] Verify both tarballs and run the packaged embedded example on Linux
-  x86_64 and macOS ARM64 from the release commit. Run
-  `python3 tools/check_release_packages.py` locally or use the **MVP checks**
-  package matrix. It checks licenses, notices and packaged READMEs, and the
-  consumer smoke test resolves both packages from an offline local registry.
-  [Cargo packaging guidance](https://doc.rust-lang.org/cargo/reference/publishing.html#packaging-a-crate)
+- [x] Verified both tarballs and ran the packaged embedded example with Rust
+  1.92 on Linux x86_64 CI and local macOS ARM64 from candidate `c839d25`.
+  `python3 tools/check_release_packages.py` checks licenses, notices and
+  packaged READMEs. Its consumer smoke test resolves both packages from an
+  offline local registry. Rerun it after any package changes.
+  [Linux package verification](https://github.com/hanar3/aerolith/actions/runs/48790595005/job/150002295956) · [Cargo packaging guidance](https://doc.rust-lang.org/cargo/reference/publishing.html#packaging-a-crate)
 
 ### Release order after approval
 
