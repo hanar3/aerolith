@@ -4,7 +4,7 @@ use std::error::Error;
 use std::io::{self, Read};
 
 use aerolith_archive::storage::{
-    ArchiveStorage, RecordingId, RecordingSpec, StorageConfig, SyncLevel,
+    ArchiveStorage, Checksum, RecordingId, RecordingSpec, StorageConfig, SyncLevel,
 };
 use serde_json::{Value, json};
 
@@ -49,7 +49,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err("expected list, preview or add".into()),
     };
 
+    let checksum = match args.next() {
+        None => None,
+        Some(value) => match value.to_str() {
+            Some("crc32") => Some(Checksum::Crc32),
+            Some("crc32c") => Some(Checksum::Crc32c),
+            _ => return Err("expected crc32 or crc32c".into()),
+        },
+    };
     let config = StorageConfig {
+        checksum,
         catalog_sync: SyncLevel::DataAndMetadata,
         segment_sync: SyncLevel::DataAndMetadata,
         ..StorageConfig::default()

@@ -49,14 +49,20 @@ class Explorer(BaseHTTPRequestHandler):
         return True
 
     def run_archive(self, action, argument, body=b""):
+        command = [self.server.backend, str(self.server.directory), action, argument]
+        if self.server.checksum:
+            command.append(self.server.checksum)
         result = subprocess.run(
-            [self.server.backend, str(self.server.directory), action, argument],
+            command,
             input=body,
             capture_output=True,
             check=False,
         )
         if result.returncode:
-            self.error(500, result.stderr.decode(errors="replace").strip() or "Archive operation failed.")
+            error = result.stderr.decode(errors="replace").strip()
+            if "checksum configuration required for catalog" in error and not self.server.checksum:
+                error = "This archive uses checksums. Restart the explorer with --checksum crc32 or --checksum crc32c to match the writer."
+            self.error(500, error or "Archive operation failed.")
         else:
             self.reply(200, "application/json", result.stdout)
 
@@ -120,6 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Stopped archive directory or a new path")
     parser.add_argument("--backend", type=Path, default=ROOT / "target/debug/archive-explorer")
+    parser.add_argument("--checksum", choices=("crc32", "crc32c"), help="Match the archive writer's checksum algorithm")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     directory = args.directory.resolve()
@@ -132,6 +139,7 @@ def main():
         parser.error("choose an archive directory, an empty directory, or a new path")
     with LoopbackServer(("127.0.0.1", args.port), Explorer) as server:
         server.directory = directory
+        server.checksum = args.checksum
         server.backend = str(backend)
         server.host = f"127.0.0.1:{server.server_port}"
         print(f"Archive Explorer at http://{server.host}/\nDirectory: {directory}", flush=True)

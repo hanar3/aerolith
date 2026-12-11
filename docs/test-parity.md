@@ -51,7 +51,8 @@ and rejection of oversized entries and cross-origin writes. The explorer
 uses the existing catalog listing and embedded event APIs. The upstream
 `describeRecordingShouldDescribeExistingRecording` and
 `describeRecordingsShouldNotShowNonValidRecordings` cases cover the related
-catalog behavior.
+catalog behavior. Separate HTTP smoke runs listed, previewed, and wrote
+recordings with CRC-32 and CRC-32C, and checked the missing-checksum diagnostic.
 
 ## M3 recording evidence
 
