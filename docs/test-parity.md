@@ -32,6 +32,15 @@ This inventory is pinned to Aeron 1.54.3. Each named declaration below is **pend
 | `ArchiveMarkFileTest` lifecycle and active-owner rejection | `live_owner_and_invalid_config_are_rejected` and cross-runtime owner cases in `storage_handoff.py` | Partial. Each runtime rejects a stable active owner of the other. Split mark directories and simultaneous mixed-runtime startup remain unqualified. |
 | Java service storage and replay formats | `storage_handoff.py` plus `StorageHandoff.java` | Verified for the tested checksum-free IPC fixture. Java and Rust each append to a directory created by the other. Java verifies the Rust payload, position and reserved value. |
 
+The embedded payload adapter follows the frame layout in Aeron
+`ExclusivePublication.appendUnfragmentedMessage` and uses the existing
+Archive padding and segment writer. The storage tests cover exact payloads
+after reopening, term rollover and ID wrap, oversize rejection, and rejection
+of fragmented frames without consuming them. A pinned Java Archive also
+opened the embedded example directory and replayed all three event payloads
+at positions 64, 128 and 192. The driver-free API is a Rust convenience over
+the upstream format.
+
 ## M3 recording evidence
 
 - `RecordingInterop.java` runs the unmodified Java Archive client against the Rust service with each pinned driver. It checks the IPC control handshake, duplicate start and unknown recording errors, type-100 counter discovery, position queries, START/STOP signals, multiple images, IPC/UDP/spy capture, live rollover and auto-stop. The harness verifies the resulting segment bytes. This covers parts of `BasicArchiveTest`, `ArchiveSystemTest` and `RecordingSessionTest.shouldRecordFragmentsFromImage`.

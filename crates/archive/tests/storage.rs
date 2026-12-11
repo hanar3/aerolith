@@ -787,3 +787,61 @@ fn an_uncommitted_whole_purge_preserves_detached_history_on_restart() {
     assert_eq!(archive.verify_recording(id).unwrap().frames, 3);
     archive.close().unwrap();
 }
+
+#[test]
+fn embedded_events_preserve_payloads_through_padding_and_reopen() {
+    let directory = Directory::new();
+    let config = StorageConfig {
+        checksum: Some(aerolith_archive::storage::Checksum::Crc32c),
+        ..StorageConfig::default()
+    };
+    let mut archive = ArchiveStorage::open(directory.path(), config.clone()).unwrap();
+    let mut spec = stream(65_504);
+    spec.initial_term_id = i32::MAX;
+    let id = archive.start_recording(spec).unwrap();
+
+    assert!(matches!(
+        archive.append_event(id, &[0; 993]),
+        Err(StorageError::InvalidRecording(_))
+    ));
+    assert_eq!(archive.recording_position(id), Some(65_504));
+    assert_eq!(archive.append_event(id, b"tick\0").unwrap(), 65_600);
+    assert_eq!(archive.append_event(id, b"").unwrap(), 65_632);
+    assert_eq!(archive.stop_recording(id).unwrap(), 65_632);
+    archive.close().unwrap();
+
+    let archive = ArchiveStorage::open(directory.path(), config).unwrap();
+    let mut frames = archive.reader(id).unwrap();
+    let mut scratch = [0; 64];
+    let padding = frames.next(&mut scratch).unwrap().unwrap();
+    assert_eq!(
+        padding.header.kind,
+        aerolith_codec::frame::FrameKind::Padding
+    );
+    let data = frames.next(&mut scratch).unwrap().unwrap();
+    assert_eq!(data.header.term_id, i32::MIN);
+
+    let mut events = archive.event_reader(id).unwrap();
+    assert_eq!(events.next_event().unwrap(), Some(b"tick\0".as_slice()));
+    assert_eq!(events.next_event().unwrap(), Some(b"".as_slice()));
+    assert_eq!(events.next_event().unwrap(), None);
+    assert_eq!(events.position(), 65_632);
+}
+
+#[test]
+fn embedded_event_reader_rejects_fragmented_frames_without_consuming_them() {
+    let directory = Directory::new();
+    let mut archive = ArchiveStorage::open(directory.path(), StorageConfig::default()).unwrap();
+    let id = archive.start_recording(stream(0)).unwrap();
+    let mut fragment = frame(0, 1, 36);
+    fragment[5] = 0x80;
+    archive.append(id, &fragment).unwrap();
+    archive.stop_recording(id).unwrap();
+
+    let mut reader = archive.event_reader(id).unwrap();
+    assert!(matches!(
+        reader.next_event(),
+        Err(StorageError::Unsupported("fragmented event payload"))
+    ));
+    assert_eq!(reader.position(), 0);
+}

@@ -31,6 +31,7 @@ def main():
                    "--config", f"patch.crates-io.aeron-rs.path={json.dumps(str(source))}"]
         if args.release:
             command.append("--release")
+        command.extend(["--bin", "aerolith-native-recording", "--example", "aeron_application"])
         if args.offline:
             command.append("--offline")
         subprocess.run(command, check=True)

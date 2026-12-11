@@ -78,6 +78,43 @@ impl<'a> RecordingReader<'a> {
     }
 }
 
+/// Reads complete, unfragmented event payloads from a stopped recording.
+pub struct EventReader<'a> {
+    reader: RecordingReader<'a>,
+    buffer: Vec<u8>,
+}
+
+impl<'a> EventReader<'a> {
+    pub(super) fn new(reader: RecordingReader<'a>) -> Self {
+        let buffer = vec![0; reader.cursor.recording.stream.mtu_length as usize];
+        Self { reader, buffer }
+    }
+
+    /// The position of the next stored frame, including any intervening padding.
+    pub fn position(&self) -> i64 {
+        self.reader.position()
+    }
+
+    /// Returns the next payload without its header or alignment bytes. Padding
+    /// frames are skipped. A fragmented message returns an error at that frame.
+    pub fn next_event(&mut self) -> Result<Option<&[u8]>, StorageError> {
+        loop {
+            let Some(frame) = self.reader.next(&mut self.buffer)? else {
+                return Ok(None);
+            };
+            if frame.header.kind == FrameKind::Padding {
+                continue;
+            }
+            if frame.header.flags & 0xc0 != 0xc0 {
+                self.reader.position = frame.position;
+                return Err(StorageError::Unsupported("fragmented event payload"));
+            }
+            let length = frame.header.frame_length;
+            return Ok(Some(&self.buffer[DATA_HEADER_LENGTH..length]));
+        }
+    }
+}
+
 pub(crate) struct SegmentCursor {
     recording: RecordingDescriptor,
     segment: Option<(i64, File)>,
@@ -223,6 +260,61 @@ impl ActiveRecording {
 
     pub(super) fn position(&self) -> i64 {
         self.position
+    }
+
+    pub(super) fn append_event(
+        &mut self,
+        directory: &Path,
+        id: RecordingId,
+        payload: &[u8],
+        scratch: &mut Vec<u8>,
+        sync: SyncLevel,
+        checksum: Option<Checksum>,
+    ) -> Result<i64, StorageError> {
+        if payload.len() > self.stream.mtu_length as usize - DATA_HEADER_LENGTH {
+            return Err(StorageError::InvalidRecording(
+                "event payload exceeds recording MTU",
+            ));
+        }
+        let length = DATA_HEADER_LENGTH + payload.len();
+        let aligned = length.next_multiple_of(FRAME_ALIGNMENT);
+        let term_length = i64::from(self.stream.term_length);
+        let remaining = (term_length - self.position % term_length) as usize;
+        let padding = if aligned > remaining { remaining } else { 0 };
+        if advance(self.position, padding + aligned)? > self.stream.position_limit() {
+            return Err(FrameError::InvalidPosition.into());
+        }
+        if padding != 0 {
+            let mut header = [0; DATA_HEADER_LENGTH];
+            self.encode_event_header(&mut header, padding, FrameKind::Padding);
+            self.append(directory, id, &header, sync, checksum)?;
+        }
+        scratch.resize(aligned, 0);
+        scratch[length..].fill(0);
+        self.encode_event_header(scratch, length, FrameKind::Data);
+        scratch[DATA_HEADER_LENGTH..length].copy_from_slice(payload);
+        self.append(directory, id, scratch, sync, checksum)
+    }
+
+    fn encode_event_header(&self, frame: &mut [u8], length: usize, kind: FrameKind) {
+        let term_length = i64::from(self.stream.term_length);
+        let term_offset = (self.position % term_length) as i32;
+        let term_id = self
+            .stream
+            .initial_term_id
+            .wrapping_add((self.position / term_length) as i32);
+        let frame_type = match kind {
+            FrameKind::Data => 1u16,
+            FrameKind::Padding => 0u16,
+        };
+        frame[..DATA_HEADER_LENGTH].fill(0);
+        frame[..4].copy_from_slice(&(length as i32).to_le_bytes());
+        frame[5] = 0xc0;
+        frame[6..8].copy_from_slice(&frame_type.to_le_bytes());
+        frame[8..12].copy_from_slice(&term_offset.to_le_bytes());
+        frame[12..16].copy_from_slice(&self.stream.session_id.to_le_bytes());
+        frame[16..20].copy_from_slice(&self.stream.stream_id.to_le_bytes());
+        frame[20..24].copy_from_slice(&term_id.to_le_bytes());
     }
 
     pub(super) fn append(

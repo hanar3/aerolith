@@ -69,6 +69,36 @@ open. Connect using the same driver directory, request channel `aeron:ipc`,
 and request stream 10. After `READY`, the adapter serves Archive requests.
 Press Enter or close stdin to shut it down cleanly.
 
+## Integration example
+
+[Trading simulator capture and replay](docs/trading-sim-integration.md) shows
+how to attach Aerolith to an existing event pipeline.
+
+With the local driver and Aerolith already running, try the Rust
+[`aeron-rs` example](crates/archive/examples/aeron_application/example.rs).
+The adapter build above builds the example alongside the server.
+Use a local test driver with streams 4100 and 4101 available.
+
+```sh
+tools/native-recording/target/release/examples/aeron_application "$DRIVER_DIR"
+```
+
+The example connects to the Media Driver with `aeron-rs` and keeps its
+publisher on that connection. A separate Aerolith control session asks
+the Archive to record the existing channel and stream. The original
+`aeron-rs` connection subscribes to replay on a separate stream and feeds
+replayed inputs through the same handler.
+
+For in-process archiving without a Media Driver, see the
+[embedded Rust example](crates/archive/examples/application_integration.rs).
+It passes encoded event bytes to `ArchiveStorage::append_event` and reads
+the original payloads with `event_reader`. Aerolith writes the framing.
+Each event must fit in one frame, up to the recording MTU minus 32 bytes.
+
+```sh
+cargo run --locked -p aerolith-archive --example application_integration -- "$(mktemp -d)/archive"
+```
+
 ## Project status
 
 See the [roadmap](docs/roadmap.md#next-roadmap) for follow-up work and the

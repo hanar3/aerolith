@@ -30,7 +30,7 @@ pub use inspection::ArchiveInspection;
 use mark::Mark;
 use segment::ActiveRecording;
 pub(crate) use segment::SegmentCursor;
-pub use segment::{RecordingReader, StoredFrame};
+pub use segment::{EventReader, RecordingReader, StoredFrame};
 
 const NULL: i64 = -1;
 const VERSION: i32 = (3 << 16) | (1 << 8);
@@ -263,6 +263,7 @@ pub struct ArchiveStorage {
     config: StorageConfig,
     catalog: Catalog,
     active: BTreeMap<RecordingId, ActiveRecording>,
+    event_frame: Vec<u8>,
     failed: bool,
     mark: Mark,
 }
@@ -330,6 +331,7 @@ impl ArchiveStorage {
             config,
             catalog,
             active: BTreeMap::new(),
+            event_frame: Vec::new(),
             failed: false,
             mark,
         })
@@ -384,6 +386,12 @@ impl ArchiveStorage {
         RecordingReader::new(&self.directory, descriptor, self.config.checksum)
     }
 
+    /// Opens a reader over the payloads of a stopped, unfragmented recording.
+    /// Allocates a reusable buffer sized to the recording MTU.
+    pub fn event_reader(&self, id: RecordingId) -> Result<EventReader<'_>, StorageError> {
+        Ok(EventReader::new(self.reader(id)?))
+    }
+
     pub(crate) fn prepare_replica(
         &mut self,
         source: &RecordingDescriptor,
@@ -435,6 +443,27 @@ impl ArchiveStorage {
             Ok(position) => Ok(position),
             Err(error) => self.write_failure(error),
         }
+    }
+
+    /// Appends one application event without a Media Driver. Aerolith supplies
+    /// the frame header, alignment and any padding needed to roll to a new term.
+    /// Payloads must fit in one frame (recording MTU minus the 32-byte header).
+    /// Returns the written position after the configured synchronization succeeds.
+    pub fn append_event(&mut self, id: RecordingId, payload: &[u8]) -> Result<i64, StorageError> {
+        self.check_health()?;
+        let Some(writer) = self.active.get_mut(&id) else {
+            return Err(self.inactive(id));
+        };
+        writer
+            .append_event(
+                &self.directory,
+                id,
+                payload,
+                &mut self.event_frame,
+                self.config.segment_sync,
+                self.config.checksum,
+            )
+            .or_else(|error| self.write_failure(error))
     }
 
     pub fn stop_recording(&mut self, id: RecordingId) -> Result<i64, StorageError> {

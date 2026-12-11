@@ -9,3 +9,7 @@ publish = false
 aerolith-archive = { path = "../../crates/archive" }
 aerolith-codec = { path = "../../crates/codec" }
 aeron-rs = "=0.1.8"
+
+[[example]]
+name = "aeron_application"
+path = "../../crates/archive/examples/aeron_application/example.rs"
