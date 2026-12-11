@@ -111,5 +111,5 @@ IPC baseline. Follow [AGENTS.md](AGENTS.md) when contributing and see
 
 Aerolith is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for
 Aeron and `aeron-rs` attribution. The upstream schemas retain their
-[original license](crates/codec/schema/LICENSE). The Cargo packages are
-marked `publish = false`.
+[original license](crates/codec/schema/LICENSE). The Archive and codec crates
+target crates.io. The native tools and fuzz harness are repository-only.

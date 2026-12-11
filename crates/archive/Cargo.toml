@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "Native Rust Aeron Archive service, client, and embedded storage"
 readme = "README.md"
-publish = false
+publish = ["crates-io"]
 exclude = ["/examples/aeron_application/"]
 
 [dependencies]

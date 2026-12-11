@@ -46,7 +46,7 @@ M0 checked the inventories and source references against local pinned checkouts.
 ## crates.io release checklist
 
 First release candidates are `aerolith-codec 0.1.0` and
-`aerolith-archive 0.1.0`. Both currently have `publish = false`.
+`aerolith-archive 0.1.0`. Both manifests restrict publication to crates.io.
 The native adapter, native probe and fuzz harness are outside these packages.
 An unpublished adapter is required for the repository's standalone Media
 Driver example. The shipped embedded example uses the archive crate alone.
@@ -74,8 +74,9 @@ Driver example. The shipped embedded example uses the archive crate alone.
 - [x] Scope the first release to the two 0.1.0 workspace crates and the
   documented MVP. The tools and fuzz harness stay unpublished. The maintainer
   authorized publication once the pre-publication checks are complete.
-- [ ] Confirm the crates.io owner and a publishing credential for both
-  first-time uploads. Keep `publish = false` until the release gate passes.
+- [x] The maintainer confirmed crates.io owner `hanar3` and authorized
+  both first-time uploads. The registry recognized the Cargo credential.
+  Crate names were rechecked immediately before the release.
   [Cargo publishing requirements](https://doc.rust-lang.org/cargo/reference/publishing.html#before-your-first-publish)
 - [x] Package a README for each crate and record the first release in the
   [changelog](../CHANGELOG.md). Both package READMEs describe the supported
