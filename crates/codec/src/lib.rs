@@ -1,4 +1,4 @@
-//! Checked binary layouts for the pinned Aeron Archive schemas.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 use std::{error::Error, fmt};

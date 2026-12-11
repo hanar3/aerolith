@@ -16,7 +16,7 @@ The maintainer approved the M0 direction with a replaceable transport from the f
 | M9 | Benchmark and optimize matched services and client paths. Measure earlier slices before optimizing. | In progress. Storage append microbenchmark and matched Java/Rust IPC throughput on hosted Linux x86_64 are recorded. Dedicated-host and UDP runs, client-only comparisons, latency, resource measurements, and durability checks remain open. See [benchmark methodology](benchmarking.md). |
 | M10 | MVP source handoff. | Quickstart, pinned build and interoperability instructions, security reporting, and Linux CI at the declared MSRV. Publication readiness remains open. |
 
-Keep each milestone change reviewable. Start from upstream citations and exact tests, land a small working slice, run normal entry points, update both matrices and record outstanding limitations. Re-check the sparse crate index before choosing a name. On Dec 9, 2026, the public index returned 404 for `aerolith`, `aerolith-archive` and `aeron-archive`. This is a point-in-time check. Prefer `aerolith-archive` as a descriptive candidate that avoids suggesting an official Aeron project. Verify license and notice inclusion and the MSRV before first packaging.
+Keep each milestone change reviewable. Start from upstream citations and exact tests, land a small working slice, run normal entry points, update both matrices and record outstanding limitations. Track the publication gates in the [crates.io release checklist](#cratesio-release-checklist).
 
 M0 checked the inventories and source references against local pinned checkouts. Runtime interop, crash scenarios and throughput are future gates. The M0 host had no Java runtime available for an upstream execution baseline.
 
@@ -40,8 +40,64 @@ M0 checked the inventories and source references against local pinned checkouts.
   benchmark and preserve positions, payloads, reserved values, and backpressure
   behavior. Dedicated hardware, UDP, latency, resource, durability and
   client-only comparisons remain open. [Benchmark results](benchmarking.md#linux-x86_64-results)
-- **Release preparation.** Aerolith is Apache-2.0 and records upstream attribution
-  in the root NOTICE. Verify that distribution artifacts include applicable
-  notices, review the public API and SemVer policy, complete rustdoc and examples, add
-  release and contribution documentation, audit dependencies, and dry-run
-  packaging. Releases and crate publication require maintainer approval.
+- **Release preparation.** Follow the [crates.io release checklist](#cratesio-release-checklist).
+  Releases and crate publication require maintainer approval.
+
+## crates.io release checklist
+
+First release candidates are `aerolith-codec 0.1.0` and
+`aerolith-archive 0.1.0`. Both currently have `publish = false`.
+The native adapter, native probe and fuzz harness are outside these packages.
+An unpublished adapter is required for the repository's standalone Media
+Driver example. The shipped embedded example uses the archive crate alone.
+
+### Verified as of December 11, 2026
+
+- [x] Both manifests resolve to Apache-2.0 with description, repository and
+  Rust 1.92 metadata.
+- [x] Offline Cargo packaging built and verified both `.crate` archives.
+  The archive dry run resolved the codec tarball through a temporary local
+  registry. Both packages contain byte-for-byte `LICENSE` and `NOTICE`.
+  The codec package also contains both pinned schemas and `schema/LICENSE`.
+- [x] The workspace dependency tree contains only the two first-party crates.
+  Cargo normalizes the archive's path dependency to a registry requirement
+  for `aerolith-codec` version `0.1.0`.
+- [x] Linux Rust 1.92 CI passed format, Clippy, tests and storage inspection at
+  the packaging commit. Local rustdoc built with warnings denied.
+  [CI evidence](https://github.com/hanar3/aerolith/actions/runs/48789521578)
+- [x] The public sparse index returned HTTP 404 for both crate names on this
+  date. This check does not reserve the names. Recheck immediately before
+  release. [Archive index entry](https://index.crates.io/ae/ro/aerolith-archive) · [Codec index entry](https://index.crates.io/ae/ro/aerolith-codec)
+
+### Before opening publication
+
+- [x] Scope the first release to the two 0.1.0 workspace crates and the
+  documented MVP. The tools and fuzz harness stay unpublished. The maintainer
+  authorized publication once the pre-publication checks are complete.
+- [ ] Confirm the crates.io owner and a publishing credential for both
+  first-time uploads. Keep `publish = false` until the release gate passes.
+  [Cargo publishing requirements](https://doc.rust-lang.org/cargo/reference/publishing.html#before-your-first-publish)
+- [x] Package a README for each crate and record the first release in the
+  [changelog](../CHANGELOG.md). Both package READMEs describe the supported
+  scope, and the repository documents the experimental adapter boundary and
+  contribution guide.
+- [x] Review the initial public API and document the [SemVer and MSRV
+  policies](release-policy.md). Both crate-level examples passed doctests.
+- [x] Document the 0.1 MVP scope and carry broader M8 qualification and the
+  M9 large-message replay gap forward to the next roadmap.
+- [ ] Verify both tarballs and run the packaged embedded example on Linux
+  x86_64 and macOS ARM64 from the release commit. Run
+  `python3 tools/check_release_packages.py` locally or use the **MVP checks**
+  package matrix. It checks licenses, notices and packaged READMEs, and the
+  consumer smoke test resolves both packages from an offline local registry.
+  [Cargo packaging guidance](https://doc.rust-lang.org/cargo/reference/publishing.html#packaging-a-crate)
+
+### Release order after approval
+
+- [ ] Publish `aerolith-codec` first and confirm Cargo can resolve the intended
+  version from the public index.
+- [ ] Run the archive publication dry run against crates.io using that codec
+  version, then publish `aerolith-archive`. Verify installation and the
+  embedded example from a fresh consumer project.
+- [ ] Tag the published commit and attach the changelog and compatibility
+  notes.

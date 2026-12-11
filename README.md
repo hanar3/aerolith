@@ -101,6 +101,7 @@ cargo run --locked -p aerolith-archive --example application_integration -- "$(m
 
 ## Project status
 
+See the [release policy](docs/release-policy.md) and [changelog](CHANGELOG.md).
 See the [roadmap](docs/roadmap.md#next-roadmap) for follow-up work and the
 [benchmark results](docs/benchmarking.md#linux-x86_64-results) for the current
 IPC baseline. Follow [AGENTS.md](AGENTS.md) when contributing and see

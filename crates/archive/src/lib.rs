@@ -1,4 +1,4 @@
-//! Native Aeron Archive foundations.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 pub mod transport;

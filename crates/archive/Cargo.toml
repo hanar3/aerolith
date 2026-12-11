@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Native Rust Aeron Archive service, client, and embedded storage"
+readme = "README.md"
 publish = false
 exclude = ["/examples/aeron_application/"]
 

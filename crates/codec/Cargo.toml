@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Aeron Archive SBE codecs and recording frame layouts"
+readme = "README.md"
 publish = false
 
 [lints]
