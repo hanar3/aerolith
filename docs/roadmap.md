@@ -95,16 +95,12 @@ Driver example. The shipped embedded example uses the archive crate alone.
 
 ### Release order after approval
 
-The codec publication dry run passed on December 11, 2026. crates.io
-rejected the first upload because the publishing account needs a verified
-email address. The maintainer must verify it in the
-[crates.io profile](https://crates.io/settings/profile) before retrying.
-The archive upload depends on the codec appearing in the public index.
-
-- [ ] Publish `aerolith-codec` first and confirm Cargo can resolve the intended
-  version from the public index.
-- [ ] Run the archive publication dry run against crates.io using that codec
-  version, then publish `aerolith-archive`. Verify installation and the
-  embedded example from a fresh consumer project.
-- [ ] Tag the published commit and attach the changelog and compatibility
-  notes.
+- [x] Published `aerolith-codec 0.1.0` first and confirmed Cargo resolved
+  it from the public index. [Published codec](https://crates.io/crates/aerolith-codec/0.1.0)
+- [x] Verified the archive dry run against the public codec, then published
+  `aerolith-archive 0.1.0`. A fresh consumer resolved both published crates
+  and replayed the embedded example. The installed archive tool verified
+  three frames through position 192.
+  [Published archive](https://crates.io/crates/aerolith-archive/0.1.0)
+- [x] Tagged the exact published source commit as `v0.1.0` with links to
+  the [changelog](../CHANGELOG.md) and [compatibility notes](compatibility.md).

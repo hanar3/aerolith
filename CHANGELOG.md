@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 release candidate
+## 0.1.0
 
 - Add native Rust Archive recording, replay, replication, and a caller-driven
   Archive control client with a replaceable transport.
