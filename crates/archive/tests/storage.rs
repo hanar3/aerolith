@@ -796,8 +796,11 @@ fn embedded_events_preserve_payloads_through_padding_and_reopen() {
         ..StorageConfig::default()
     };
     let mut archive = ArchiveStorage::open(directory.path(), config.clone()).unwrap();
-    let mut spec = stream(65_504);
-    spec.initial_term_id = i32::MAX;
+    let spec = RecordingSpec {
+        start_position: 65_504,
+        initial_term_id: i32::MAX,
+        ..RecordingSpec::embedded(44)
+    };
     let id = archive.start_recording(spec).unwrap();
 
     assert!(matches!(

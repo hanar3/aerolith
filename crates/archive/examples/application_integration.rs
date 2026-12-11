@@ -13,18 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expected a fresh archive directory")?;
     std::fs::create_dir(&directory)?;
     let mut archive = ArchiveStorage::open(directory, StorageConfig::default())?;
-    let recording = archive.start_recording(RecordingSpec {
-        start_position: 0,
-        initial_term_id: 15,
-        term_length: 65_536,
-        segment_length: 65_536,
-        mtu_length: 1024,
-        session_id: 33,
-        stream_id: 44,
-        stripped_channel: "aeron:ipc".into(),
-        original_channel: "aeron:ipc?term-length=64k|mtu=1024".into(),
-        source_identity: "example-input".into(),
-    })?;
+    let recording = archive.start_recording(RecordingSpec::embedded(44))?;
 
     let mut live_total = 0;
     for event in [3_i64, -2, 5] {

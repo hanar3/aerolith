@@ -206,6 +206,26 @@ pub struct RecordingSpec {
 }
 
 impl RecordingSpec {
+    /// Defaults for recording application payloads directly into storage.
+    ///
+    /// Uses a zero start position, 64 KiB terms and segments, and a 1 KiB MTU
+    /// (up to 992 payload bytes per event). The IPC channel strings are catalog
+    /// metadata. This constructor does not open a driver connection.
+    pub fn embedded(stream_id: i32) -> Self {
+        Self {
+            start_position: 0,
+            initial_term_id: 0,
+            term_length: 65_536,
+            segment_length: 65_536,
+            mtu_length: 1024,
+            session_id: 0,
+            stream_id,
+            stripped_channel: "aeron:ipc".into(),
+            original_channel: "aeron:ipc?term-length=64k|mtu=1024".into(),
+            source_identity: "embedded".into(),
+        }
+    }
+
     fn position_limit(&self) -> i64 {
         i64::from(self.term_length) << 31
     }
