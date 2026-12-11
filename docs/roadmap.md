@@ -95,6 +95,12 @@ Driver example. The shipped embedded example uses the archive crate alone.
 
 ### Release order after approval
 
+The codec publication dry run passed on December 11, 2026. crates.io
+rejected the first upload because the publishing account needs a verified
+email address. The maintainer must verify it in the
+[crates.io profile](https://crates.io/settings/profile) before retrying.
+The archive upload depends on the codec appearing in the public index.
+
 - [ ] Publish `aerolith-codec` first and confirm Cargo can resolve the intended
   version from the public index.
 - [ ] Run the archive publication dry run against crates.io using that codec
