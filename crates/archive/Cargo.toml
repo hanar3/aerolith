@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Native Rust Aeron Archive service, client, and embedded storage"
 publish = false
+exclude = ["/examples/aeron_application/"]
 
 [dependencies]
-aerolith-codec = { path = "../codec" }
+aerolith-codec = { version = "0.1.0", path = "../codec" }
 
 [lints]
 workspace = true
